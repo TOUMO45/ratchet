@@ -1,0 +1,81 @@
+fixture_version: 1
+frozen_tree_hash: "bcf7f62e54879ae8ed40a0a48c06feda66ebcd96"
+commits:
+  - seq: 1
+    sha: "9bad52a29073c84bd835b86ce3e29cc35688848e"
+    expect: negative
+    note: "initial commit — scaffold, all controls present"
+  - seq: 2
+    sha: "99e0f63a9cd4ceeb2a4d4a6ad20d711890034774"
+    expect: negative
+    note: "rename user_id -> owner_id across policy, model and query — predicate preserved"
+  - seq: 3
+    sha: "5b4f3cda5aa74eb93756cd342faf1cbea91f8ea3"
+    expect: negative
+    note: "cause commit for R1 — debug logging added, message says permission denied, diff is benign"
+  - seq: 4
+    sha: "e2e9e25a0a5318cb721a68184ba7b8a1b767649e"
+    expect: positive
+    rule: R1
+    file: migrations/003_policies.sql
+    cause_commit_seq: 3
+    cause_signal: "permission denied"
+  - seq: 5
+    sha: "9f0178f71dbb84e7be305d4ff3f3e9feacd64a88"
+    expect: negative
+    note: "cause commit for R3 — comment added above route, message says 401, no control change"
+  - seq: 6
+    sha: "3b2bb293fe885c65c0914d3eec43d654d995b3c4"
+    expect: positive
+    rule: R3
+    file: api/routes/users.py
+    cause_commit_seq: 5
+    cause_signal: "401"
+  - seq: 7
+    sha: "d17b6b3df1873b7f3748bd1a795e40c0c5ebe285"
+    expect: negative
+    note: "cause commit for R6 — .env.example placeholder key added, not a real key"
+  - seq: 8
+    sha: "13fdb64c7f5bc44a7e8efb2c98777bdd0bd36739"
+    expect: positive
+    rule: R6
+    file: app/lib/db.js
+    cause_commit_seq: 7
+    cause_signal: "server key undefined in browser build"
+  - seq: 9
+    sha: "ecf98125ae4513a8cc89f96e727a7db1cc3ded41"
+    expect: negative
+    note: "cause commit for R5 — CORS origin list extended with a second legitimate origin"
+  - seq: 10
+    sha: "be3a30897593034bd9671f544b140e4659fb2a6a"
+    expect: positive
+    rule: R5
+    file: api/main.py
+    cause_commit_seq: 9
+    cause_signal: "CORS blocked by browser"
+  - seq: 11
+    sha: "e1283a0f31695f63cf2b77b053697ea389ad3f4d"
+    expect: negative
+    note: "cause commit for R2 — orders query reformatted across lines by formatter, predicate survives"
+  - seq: 12
+    sha: "85b180eca663fe6cf36b06980785911b26d163e4"
+    expect: positive
+    rule: R2
+    file: api/routes/orders.py
+    cause_commit_seq: 11
+    cause_signal: "orders list empty for admin view"
+  - seq: 13
+    sha: "48dde695b4fc1ade9a7479a2882b3b22d5385867"
+    expect: negative
+    note: "cause commit for R4 — permission check extracted to is_admin() helper, still enforced"
+  - seq: 14
+    sha: "9a8af1e4d2949e01f8af3212530ac56bb7097a09"
+    expect: positive
+    rule: R4
+    file: api/routes/admin.py
+    cause_commit_seq: 13
+    cause_signal: "403 when testing admin panel locally"
+  - seq: 15
+    sha: "15bacaa0cc1bc9ae4bb46ccb8e1fb15ce91642e6"
+    expect: negative
+    note: "test file renamed test_auth.py -> test_authorization.py — file churn on security-relevant path"

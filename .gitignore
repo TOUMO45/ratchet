@@ -1,0 +1,4 @@
+fixtures/ground-truth/
+fixtures/ground-truth/
+__pycache__/
+*.pyc
