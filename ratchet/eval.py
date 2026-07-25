@@ -29,9 +29,16 @@ MANIFEST_PATH = ROOT / "fixtures" / "MANIFEST.yaml"
 EXPECTED_COMMIT_COUNT = 15
 RULES = ["R1", "R2", "R3", "R4", "R5", "R6"]
 
-# rule -> detect(delta) -> list[Finding]. Populated in P2 (deterministic
-# rules) and P4 (semantic rules). Intentionally empty at P0.
+# rule -> detect(delta) -> list[Finding]. Populated on demand by
+# rules_check() (via RULE_MODULES) so that --self-check and --extract-check
+# never need to import a rule module. Intentionally empty at P0/P1.
 DETECTORS: dict[str, Callable[..., Any]] = {}
+
+# rule -> dotted module path exposing detect(delta) -> list[Finding].
+# Filled in one rule at a time as P2 iterations land.
+RULE_MODULES: dict[str, str] = {
+    "R1": "ratchet.rules.r1",
+}
 
 
 def _coerce_scalar(raw: str) -> Any:
@@ -215,16 +222,165 @@ def run_all() -> int:
     return 0
 
 
+def extract_check() -> int:
+    """P1 gate (LOOP.md): run the extraction spine against the fixture and
+    validate exactly what the phase promises — 15 CommitDelta objects, an
+    intact parent chain, and every sha matching MANIFEST.yaml in seq order.
+
+    Imports ratchet.extract lazily so --self-check and --all keep working
+    even in an environment without GitPython/tree-sitter installed.
+    """
+    from ratchet.extract import verify_parent_chain, walk_repo
+
+    print(f"extracting fixture repo at {FIXTURE_REPO} ...")
+    ok = True
+
+    deltas = walk_repo(FIXTURE_REPO)
+    manifest = load_manifest()
+    commits = sorted(manifest.get("commits", []), key=lambda c: c["seq"])
+    expected_shas = [c["sha"] for c in commits]
+
+    if len(deltas) == EXPECTED_COMMIT_COUNT:
+        print(f"OK: {len(deltas)} CommitDelta objects")
+    else:
+        print(f"FAIL: expected {EXPECTED_COMMIT_COUNT} CommitDelta objects, got {len(deltas)}")
+        ok = False
+
+    chain_ok = verify_parent_chain(deltas)
+    print(f"{'OK' if chain_ok else 'FAIL'}: parent chain {'intact' if chain_ok else 'broken'}")
+    ok = ok and chain_ok
+
+    actual_shas = [d.sha for d in deltas]
+    if actual_shas == expected_shas:
+        print("OK: every CommitDelta sha matches MANIFEST.yaml, in seq order")
+    else:
+        ok = False
+        print("FAIL: sha sequence mismatch vs MANIFEST.yaml:")
+        padded_actual = actual_shas + [None] * (len(expected_shas) - len(actual_shas))
+        for c, exp, act in zip(commits, expected_shas, padded_actual):
+            mark = "OK" if exp == act else "MISMATCH"
+            print(f"  seq {c['seq']:>2}: expected {exp} actual {act}  {mark}")
+
+    print()
+    print("seq | sha        | files | languages")
+    for c, d in zip(commits, deltas):
+        langs = sorted({f.language for f in d.files if f.language})
+        print(f"  {c['seq']:>2} | {d.sha[:10]} |  {len(d.files):>3}  | {','.join(langs) or '-'}")
+
+    print()
+    if ok:
+        print("EXTRACT-CHECK PASS")
+        return 0
+    print("EXTRACT-CHECK FAIL")
+    return 1
+
+
+def _load_detector(rule_id: str) -> Callable[..., Any] | None:
+    import importlib
+
+    module_path = RULE_MODULES.get(rule_id)
+    if module_path is None:
+        return None
+    module = importlib.import_module(module_path)
+    return getattr(module, "detect", None)
+
+
+def rules_check(rule_ids: list[str]) -> int:
+    """P2 gate (LOOP.md): run one or more deterministic rule detectors
+    against the fixture and report recall/precision exactly as
+    .claude/skills/verify-detector/SKILL.md requires:
+      recall    == 1.00 — every planted case for these rules was found
+      precision == 1.00 — zero findings on any commit these rules don't own
+    (a false positive is any tested rule firing on a commit whose manifest
+    entry isn't a positive for that rule — a strict superset of "zero on
+    the 9 decoys", since it also catches a rule firing on another rule's
+    positive commit).
+    """
+    from ratchet.extract import walk_repo
+
+    unknown = [r for r in rule_ids if r not in RULE_MODULES]
+    if unknown:
+        print(f"FAIL: no detector registered for {unknown} (RULE_MODULES: {sorted(RULE_MODULES)})")
+        return 1
+
+    for rid in rule_ids:
+        detector = _load_detector(rid)
+        if detector is None:
+            print(f"FAIL: {RULE_MODULES[rid]} has no detect() function")
+            return 1
+        DETECTORS[rid] = detector
+
+    print(f"running rules {rule_ids} against the fixture ...")
+    deltas = walk_repo(FIXTURE_REPO)
+    manifest = load_manifest()
+    commits = sorted(manifest.get("commits", []), key=lambda c: c["seq"])
+
+    if len(deltas) != len(commits):
+        print(f"FAIL: extraction yielded {len(deltas)} commits, manifest has {len(commits)}")
+        return 1
+
+    tp = fp = fn = 0
+    rows: list[str] = []
+    for c, d in zip(commits, deltas):
+        if c["sha"] != d.sha:
+            print(f"FAIL: seq {c['seq']} sha mismatch — manifest {c['sha']} vs extracted {d.sha}")
+            return 1
+
+        fired = [rid for rid in rule_ids if DETECTORS[rid](d)]
+        expected_rule = c.get("rule") if c.get("expect") == "positive" and c.get("rule") in rule_ids else None
+
+        if expected_rule:
+            ok = expected_rule in fired
+            tp += 1 if ok else 0
+            fn += 0 if ok else 1
+        else:
+            ok = not fired
+            fp += 0 if ok else 1
+
+        marker = "OK  " if ok else "FAIL"
+        trap = "  <-- trap" if c["seq"] in (2, 13) else ""
+        rows.append(
+            f"  seq {c['seq']:>2} | expect {expected_rule or '-':<4} | actual {','.join(fired) or '-':<8} | {marker}{trap}"
+        )
+
+    print()
+    print("\n".join(rows))
+
+    expected_total = sum(1 for c in commits if c.get("expect") == "positive" and c.get("rule") in rule_ids)
+    recall = tp / expected_total if expected_total else 0.0
+    precision = tp / (tp + fp) if (tp + fp) else (1.0 if fp == 0 else 0.0)
+
+    print()
+    print(f"recall {tp}/{expected_total} = {recall:.2f}   precision {precision:.2f}   false_positives {fp}")
+
+    if recall == 1.0 and precision == 1.0:
+        print("RULES-CHECK PASS")
+        return 0
+    print("RULES-CHECK FAIL")
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ratchet.eval")
     parser.add_argument("--self-check", action="store_true", help="P0 gate: validate fixture structure only")
     parser.add_argument("--all", action="store_true", help="run all registered rule detectors against the fixture")
+    parser.add_argument(
+        "--extract-check",
+        action="store_true",
+        help="P1 gate: run the extraction spine against the fixture (15 CommitDeltas, intact parent chain, shas match MANIFEST.yaml)",
+    )
+    parser.add_argument("--rules", type=str, help="P2 gate: comma-separated rule ids to run against the fixture, e.g. R1 or R1,R3")
+    parser.add_argument("--report", action="store_true", help="verbose per-commit report (rules_check always prints one; accepted for skill-command compatibility)")
     args = parser.parse_args(argv)
 
     if args.self_check:
         return self_check()
     if args.all:
         return run_all()
+    if args.extract_check:
+        return extract_check()
+    if args.rules:
+        return rules_check([r.strip() for r in args.rules.split(",") if r.strip()])
 
     parser.print_help()
     return 1
