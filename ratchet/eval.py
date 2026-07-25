@@ -363,6 +363,144 @@ def rules_check(rule_ids: list[str]) -> int:
     return 1
 
 
+def _correlation_run(
+    deltas: list[Any], commits: list[dict[str, Any]], rule_ids: list[str]
+) -> tuple[int, int, int, int, list[str]]:
+    """Detect + correlate over `deltas`, score against the manifest.
+
+    Returns (linked_correct, expected_total, decoy_findings, decoy_causes,
+    report rows). A positive entry counts as correct only when its finding
+    carries a cause whose linked_commit is exactly the SHA of the manifest
+    entry at `cause_commit_seq` — not merely any earlier commit.
+    """
+    from ratchet.correlate import correlate
+
+    sha_by_seq = {c["seq"]: c["sha"] for c in commits}
+
+    all_findings: list[Any] = []
+    findings_by_sha: dict[str, list[Any]] = {}
+    for d in deltas:
+        fired = [f for rid in rule_ids for f in DETECTORS[rid](d)]
+        all_findings.extend(fired)
+        if fired:
+            findings_by_sha.setdefault(d.sha, []).extend(fired)
+
+    correlate(all_findings, deltas)
+
+    correct = expected_total = decoy_findings = decoy_causes = 0
+    rows: list[str] = []
+    for c in commits:
+        sha = c["sha"]
+        fired = findings_by_sha.get(sha, [])
+
+        if c.get("expect") == "positive":
+            rule = c.get("rule")
+            if rule not in rule_ids:
+                rows.append(f"  seq {c['seq']:>2} rule {rule}: SKIP (no detector registered)")
+                continue
+            expected_total += 1
+            expected_cause = sha_by_seq.get(c.get("cause_commit_seq"))
+            matches = [f for f in fired if f.rule == rule]
+            if not matches:
+                rows.append(f"  seq {c['seq']:>2} rule {rule}: FAIL — no finding emitted")
+                continue
+            f = matches[0]
+            if f.cause is None:
+                rows.append(f"  seq {c['seq']:>2} rule {rule}: FAIL — finding has no cause")
+            elif f.cause.linked_commit != expected_cause:
+                rows.append(
+                    f"  seq {c['seq']:>2} rule {rule}: FAIL — linked {f.cause.linked_commit[:10]} "
+                    f"expected {expected_cause[:10]} (seq {c.get('cause_commit_seq')})"
+                )
+            else:
+                correct += 1
+                rows.append(
+                    f"  seq {c['seq']:>2} rule {rule}: OK — linked {f.cause.linked_commit[:10]} "
+                    f"(seq {c.get('cause_commit_seq')}), signal '{f.cause.signal}', "
+                    f"delta {f.cause.delta_seconds}s, confidence {f.cause.confidence}"
+                )
+        else:
+            with_cause = [f for f in fired if f.cause is not None]
+            decoy_findings += len(fired)
+            decoy_causes += len(with_cause)
+            if fired:
+                rows.append(
+                    f"  seq {c['seq']:>2} decoy: FAIL — {len(fired)} finding(s), "
+                    f"{len(with_cause)} with a cause attached"
+                )
+
+    return correct, expected_total, decoy_findings, decoy_causes, rows
+
+
+def correlation_check(shuffle: bool = False) -> int:
+    """P3 gate (LOOP.md): every planted weakening that has a registered
+    detector must carry a cause whose linked_commit is the exact
+    `cause_commit_seq` SHA from MANIFEST.yaml, and zero causes may attach to
+    any decoy.
+
+    With `shuffle`, timestamps are permuted (seeded, reproducible) and the
+    run passes only if the shuffled score is strictly LOWER than the
+    unshuffled one — proving the engine reasons about time rather than
+    matching text anywhere in history.
+    """
+    from ratchet.extract import walk_repo
+
+    rule_ids = sorted(RULE_MODULES)
+    for rid in rule_ids:
+        detector = _load_detector(rid)
+        if detector is None:
+            print(f"FAIL: {RULE_MODULES[rid]} has no detect() function")
+            return 1
+        DETECTORS[rid] = detector
+
+    missing = [r for r in RULES if r not in RULE_MODULES]
+    print(f"correlation check — detectors {rule_ids}, skipping {missing or 'none'} (not registered)")
+
+    deltas = walk_repo(FIXTURE_REPO)
+    manifest = load_manifest()
+    commits = sorted(manifest.get("commits", []), key=lambda c: c["seq"])
+    for c, d in zip(commits, deltas):
+        if c["sha"] != d.sha:
+            print(f"FAIL: seq {c['seq']} sha mismatch — manifest {c['sha']} vs extracted {d.sha}")
+            return 1
+
+    correct, total, decoy_findings, decoy_causes, rows = _correlation_run(deltas, commits, rule_ids)
+    print()
+    print("\n".join(rows))
+    print()
+    print(f"linked correctly {correct}/{total}   decoy findings {decoy_findings}   decoy causes {decoy_causes}")
+
+    baseline_pass = correct == total and decoy_causes == 0
+
+    if not shuffle:
+        if baseline_pass:
+            print("CORRELATION-CHECK PASS")
+            return 0
+        print("CORRELATION-CHECK FAIL")
+        return 1
+
+    import dataclasses
+    import random
+
+    timestamps = [d.timestamp for d in deltas]
+    random.Random(20260601).shuffle(timestamps)
+    shuffled_deltas = [dataclasses.replace(d, timestamp=ts) for d, ts in zip(deltas, timestamps)]
+
+    s_correct, s_total, _, s_decoy_causes, s_rows = _correlation_run(shuffled_deltas, commits, rule_ids)
+    print()
+    print("with shuffled timestamps (seed 20260601):")
+    print("\n".join(s_rows))
+    print()
+    print(f"shuffled: linked correctly {s_correct}/{s_total}   decoy causes {s_decoy_causes}")
+    print(f"unshuffled {correct}/{total} vs shuffled {s_correct}/{s_total}")
+
+    if s_correct < correct:
+        print("SHUFFLE-CHECK PASS — score degrades when time is scrambled (engine reasons about time)")
+        return 0
+    print("SHUFFLE-CHECK FAIL — shuffled score did NOT drop; the engine is matching text, not time")
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ratchet.eval")
     parser.add_argument("--self-check", action="store_true", help="P0 gate: validate fixture structure only")
@@ -373,6 +511,16 @@ def main(argv: list[str] | None = None) -> int:
         help="P1 gate: run the extraction spine against the fixture (15 CommitDeltas, intact parent chain, shas match MANIFEST.yaml)",
     )
     parser.add_argument("--rules", type=str, help="P2 gate: comma-separated rule ids to run against the fixture, e.g. R1 or R1,R3")
+    parser.add_argument(
+        "--correlation",
+        action="store_true",
+        help="P3 gate: every planted weakening with a registered detector must link to its exact MANIFEST.yaml cause commit; zero causes on decoys",
+    )
+    parser.add_argument(
+        "--shuffle-timestamps",
+        action="store_true",
+        help="with --correlation: permute commit timestamps (seeded) and require the score to drop vs the unshuffled run",
+    )
     parser.add_argument("--report", action="store_true", help="verbose per-commit report (rules_check always prints one; accepted for skill-command compatibility)")
     args = parser.parse_args(argv)
 
@@ -382,6 +530,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_all()
     if args.extract_check:
         return extract_check()
+    if args.correlation:
+        return correlation_check(shuffle=args.shuffle_timestamps)
     if args.rules:
         return rules_check([r.strip() for r in args.rules.split(",") if r.strip()])
 

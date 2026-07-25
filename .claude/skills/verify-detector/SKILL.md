@@ -11,17 +11,17 @@ A rule is complete only when it is measured against the frozen ground truth.
 ## Steps
 
 1. **Confirm the ground truth is intact.**
-   ```bash
+```bash
    git diff --quiet HEAD -- fixtures/ && echo "FIXTURES CLEAN" || echo "FIXTURES MODIFIED — STOP"
    python -m ratchet.eval --self-check   # tree hash must match MANIFEST.yaml
-   ```
+```
    If fixtures were modified: **stop immediately, revert, and report to the human.**
-   Editing the fixture to make a rule pass is the failure mode this project exists to detect.
+   Editing the fixture to make a rule pass is the failure mode this product exists to detect.
 
 2. **Run the eval harness on the rule.**
-   ```bash
+```bash
    python -m ratchet.eval --rules <RULE_IDS> --report
-   ```
+```
 
 3. **Assert the numbers.** PASS requires all three:
    - `recall == 1.00` — every planted case for these rules was found
@@ -35,9 +35,9 @@ A rule is complete only when it is measured against the frozen ground truth.
    These two are the designed traps. A rule that misses them is not finished.
 
 5. **Regression check.** Re-run the full suite, not only the new rule:
-   ```bash
+```bash
    python -m ratchet.eval --all && pytest -q
-   ```
+```
    A new rule must not lower any previously green number.
 
 6. **Smoke on reality.** Run the rule against one real public repo. It must not crash and must not
