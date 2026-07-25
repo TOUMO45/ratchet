@@ -40,6 +40,11 @@ class Finding:
     impact: str
     verdict: str = "confirmed"
     cause: Cause | None = None
+    # Whether the weakened construct still matches against the repo's current
+    # HEAD (CHECKLIST POINT 8). None = not yet re-checked; True = still weak
+    # today (a live lead); False = restored since, historical only. Computed
+    # by ratchet.live.check_still_present, never assumed.
+    still_present: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,4 +58,5 @@ class Finding:
             "cause": None if self.cause is None else self.cause.to_dict(),
             "impact": self.impact,
             "verdict": self.verdict,
+            "still_present": self.still_present,
         }

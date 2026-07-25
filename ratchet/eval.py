@@ -22,6 +22,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from ratchet.rules import RULE_MODULES
+
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_REPO = ROOT / "fixtures" / "ground-truth"
 MANIFEST_PATH = ROOT / "fixtures" / "MANIFEST.yaml"
@@ -35,13 +37,8 @@ RULES = ["R1", "R2", "R3", "R4", "R5", "R6"]
 DETECTORS: dict[str, Callable[..., Any]] = {}
 
 # rule -> dotted module path exposing detect(delta) -> list[Finding].
-# Filled in one rule at a time as P2 iterations land.
-RULE_MODULES: dict[str, str] = {
-    "R1": "ratchet.rules.r1",
-    "R3": "ratchet.rules.r3",
-    "R5": "ratchet.rules.r5",
-    "R6": "ratchet.rules.r6",
-}
+# Single source of truth lives in ratchet/rules/__init__.py so the eval
+# harness and the still-present re-check can never drift apart.
 
 
 def _coerce_scalar(raw: str) -> Any:
@@ -501,6 +498,54 @@ def correlation_check(shuffle: bool = False) -> int:
     return 1
 
 
+def still_present_check(only_live: bool = False) -> int:
+    """POINT 8 gate (CHECKLIST): run every registered detector against the
+    fixture, then re-check each finding against the fixture's own HEAD. All
+    planted weakenings survive to HEAD (none are restored in later fixture
+    commits), so every finding must report still_present=True.
+
+    With `only_live`, the per-finding report is filtered to still_present
+    findings only — the same filter the CLI's `--only-live` applies to real
+    scans, exercised here against the fixture.
+    """
+    from ratchet.extract import walk_repo
+    from ratchet.live import check_still_present
+
+    rule_ids = sorted(RULE_MODULES)
+    for rid in rule_ids:
+        detector = _load_detector(rid)
+        if detector is None:
+            print(f"FAIL: {RULE_MODULES[rid]} has no detect() function")
+            return 1
+        DETECTORS[rid] = detector
+
+    print(f"still-present check — detectors {rule_ids}, re-checked against fixture HEAD")
+
+    deltas = walk_repo(FIXTURE_REPO)
+    findings = [f for d in deltas for rid in rule_ids for f in DETECTORS[rid](d)]
+    check_still_present(findings, FIXTURE_REPO)
+
+    live = [f for f in findings if f.still_present]
+    shown = live if only_live else findings
+
+    print()
+    for f in sorted(shown, key=lambda f: f.rule):
+        flag = "live " if f.still_present else "gone " if f.still_present is False else "?    "
+        print(f"  {flag} {f.rule} {f.commit[:10]} {f.file}")
+    if only_live:
+        print()
+        print(f"--only-live: showing {len(live)}/{len(findings)} findings (still_present=True)")
+
+    print()
+    print(f"still_present=true {len(live)}/{len(findings)}")
+
+    if findings and len(live) == len(findings):
+        print("STILL-PRESENT-CHECK PASS")
+        return 0
+    print("STILL-PRESENT-CHECK FAIL")
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ratchet.eval")
     parser.add_argument("--self-check", action="store_true", help="P0 gate: validate fixture structure only")
@@ -521,6 +566,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="with --correlation: permute commit timestamps (seeded) and require the score to drop vs the unshuffled run",
     )
+    parser.add_argument(
+        "--still-present",
+        action="store_true",
+        help="POINT 8 gate: re-check every fixture finding against HEAD; all planted weakenings must report still_present=True",
+    )
+    parser.add_argument(
+        "--only-live",
+        action="store_true",
+        help="with --still-present: filter the finding report to still_present=True only",
+    )
     parser.add_argument("--report", action="store_true", help="verbose per-commit report (rules_check always prints one; accepted for skill-command compatibility)")
     args = parser.parse_args(argv)
 
@@ -530,6 +585,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_all()
     if args.extract_check:
         return extract_check()
+    if args.still_present:
+        return still_present_check(only_live=args.only_live)
     if args.correlation:
         return correlation_check(shuffle=args.shuffle_timestamps)
     if args.rules:

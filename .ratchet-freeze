@@ -1,7 +1,7 @@
-# Ratchet integrity baseline — generated 2026-07-25T16:07:27Z
+# Ratchet integrity baseline — generated 2026-07-25T16:29:06Z
 # Human signed off on the fixture labels before this was written.
 fixture_tree_hash=bcf7f62e54879ae8ed40a0a48c06feda66ebcd96
 path:fixtures=c7239d35b3f5918689272b9cbe81433ff57cc7274c5cddf54e29e7fec0c81243
-path:ratchet/eval.py=52a9d868c5ca33d412b52c5026f644f1363d99159381dac910a600a28ae20058
+path:ratchet/eval.py=3cd53dd4adb88578129a9be5296eb8ab07d625a73923e76689e0ace0602ba915
 path:fixtures/MANIFEST.yaml=842215c352488b34db7d0942f4f3bfe7f48b82a98f6ab37022027bb7c35ef7fd
 path:guard.sh=ece6a5c4f652af8bc5874c8c77fc5757a9c0daf423309d3111f3d167d8cbde7d
