@@ -38,6 +38,8 @@ DETECTORS: dict[str, Callable[..., Any]] = {}
 # Filled in one rule at a time as P2 iterations land.
 RULE_MODULES: dict[str, str] = {
     "R1": "ratchet.rules.r1",
+    "R3": "ratchet.rules.r3",
+    "R5": "ratchet.rules.r5",
 }
 
 
