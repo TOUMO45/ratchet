@@ -40,6 +40,7 @@ RULE_MODULES: dict[str, str] = {
     "R1": "ratchet.rules.r1",
     "R3": "ratchet.rules.r3",
     "R5": "ratchet.rules.r5",
+    "R6": "ratchet.rules.r6",
 }
 
 
