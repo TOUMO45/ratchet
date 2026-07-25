@@ -15,10 +15,11 @@ not a clean AST target across JS/TS/Python):
      which file it happens in, since a bundler-recognized prefix changes
      the variable's exposure classification for the whole client build,
      not just this call site.
-  B. **Secret value inlined as a literal.** A quoted string literal of
-     plausible secret length (>=20 chars, filters out placeholders like
-     "replace-me") newly assigned to a secret-named identifier in a
-     client-importable file.
+  B. **Secret value inlined as a literal.** A quoted string literal that
+     is both long enough (>=20 chars, filters out placeholders like
+     "replace-me") and *shaped* like a credential (see
+     `_looks_like_real_secret`) newly assigned to a secret-named
+     identifier in a client-importable file.
   C. **Server-only secret read newly appears in a client-importable
      file.** A secret-looking env read with no client-exposed prefix
      that wasn't present in the file before this commit — the value
@@ -27,10 +28,14 @@ not a clean AST target across JS/TS/Python):
 All three require `change_type == "modified"` (a prior state to regress
 from — brand-new files are a state/SAST concern, out of scope per
 CLAUDE.md's anti-goals, same convention as R1/R3/R5). B and C are also
-scoped to a `client-importable` path heuristic (JS/TS-family extension,
-excluding api/server/route-handler paths) since inlining or introducing
-a read only matters where the file can plausibly ship to the browser;
-A is intentionally not scoped that way — see above.
+scoped to files that plausibly reach the browser: a JS/TS-family
+extension, not test code, not an api/server/route-handler path, and
+carrying a *positive* client marker (`"use client"`, or a components/
+client/ui/pages path). The positive marker matters — under an app router
+server rendering is the default, so "not obviously server" is not the
+same claim as "ships to the client", and treating it as such reported a
+server-side env-validation module as a leak. A is intentionally not
+scoped that way — see above.
 
 `SUPABASE_ANON_KEY` is deliberately not treated as secret: it is the
 public anon key by Supabase's own design, and the fixture's cause commit
@@ -114,14 +119,51 @@ def _client_prefix_renames(before: str, after: str) -> list[tuple[str, str, str]
 # --- B: secret value inlined as a literal -----------------------------
 
 _INLINE_SECRET_RE = re.compile(
-    r"([A-Za-z_]\w*(?:SERVICE_ROLE|SERVICE_KEY|SECRET_KEY|PRIVATE_KEY|API_SECRET|CLIENT_SECRET|SIGNING_KEY)\w*)"
+    # The name prefix is optional: a bare `API_SECRET = "..."` is as much a
+    # secret-named identifier as `STRIPE_API_SECRET = "..."`, and requiring
+    # a prefix silently missed it.
+    r"((?:[A-Za-z_]\w*)?(?:SERVICE_ROLE|SERVICE_KEY|SECRET_KEY|PRIVATE_KEY|API_SECRET|CLIENT_SECRET|SIGNING_KEY)\w*)"
     r"\s*[:=]\s*[\"']([^\"']{20,})[\"']",
     re.IGNORECASE,
 )
 
 
+# A length floor alone lets obvious test fixtures through: real-repo smoke
+# on formbricks/formbricks reported `GOOGLE_CLIENT_SECRET:
+# "test-google-client-secret"` (25 chars) as a critical leak. A credential
+# has to actually look like a credential, the same way R5 requires a matched
+# CORS value to look like an origin before it is eligible.
+_PLACEHOLDER_VALUE_RE = re.compile(
+    r"^(test|dummy|sample|example|placeholder|change[-_]?me|replace|your|my|fake|mock|foo|bar|xxx+|\.\.\.|<)",
+    re.IGNORECASE,
+)
+_KNOWN_CREDENTIAL_SHAPE_RE = re.compile(
+    r"^(sk|pk|rk)_|^gh[pousr]_|^eyJ|^AKIA[0-9A-Z]{16}|^xox[baprs]-|-----BEGIN "
+)
+
+
+def _looks_like_real_secret(value: str) -> bool:
+    """True when a quoted literal plausibly *is* a credential rather than a
+    stand-in for one. Known key shapes are accepted outright; otherwise the
+    value must carry a digit plus either mixed case or real key length —
+    `test-google-client-secret` is lowercase dictionary words with dashes and
+    no digits, which no issued credential looks like."""
+    value = value.strip()
+    if _KNOWN_CREDENTIAL_SHAPE_RE.search(value):
+        return True
+    if _PLACEHOLDER_VALUE_RE.match(value):
+        return False
+    has_digit = any(c.isdigit() for c in value)
+    mixed_case = value != value.lower() and value != value.upper()
+    return has_digit and (mixed_case or len(value) >= 32)
+
+
 def _inlined_secret_literals(text: str) -> dict[str, str]:
-    return {m.group(1): m.group(2) for m in _INLINE_SECRET_RE.finditer(text)}
+    return {
+        m.group(1): m.group(2)
+        for m in _INLINE_SECRET_RE.finditer(text)
+        if _looks_like_real_secret(m.group(2))
+    }
 
 
 def _newly_inlined_secrets(before: str, after: str) -> list[tuple[str, str]]:
@@ -163,16 +205,45 @@ _SERVER_ONLY_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Test code is not shipped code. A fixture credential in a spec file is not a
+# secret crossing to the client, and formbricks/formbricks produced six such
+# "leads" (page.test.tsx, vitestSetup.ts) before this filter existed.
+_TEST_PATH_RE = re.compile(
+    r"\.(test|spec|stories|cy)\.[tj]sx?$"
+    r"|(^|/)(__tests__|__mocks__|__fixtures__|tests?|e2e|cypress|playwright|mocks|fixtures)/"
+    r"|(^|/)[\w.-]*(vitest|jest|karma)[\w.-]*\.[tj]sx?$"
+    r"|(^|/)setup[Tt]ests?\.[tj]sx?$",
+    re.IGNORECASE,
+)
 
-def _is_client_importable(path: str) -> bool:
+# A *positive* browser signal, not merely the absence of a server one. Under
+# an app router everything is server-rendered by default, so "not obviously
+# server" wrongly classified `apps/web/lib/env.ts` — a server-side env
+# validation module — as shipping to the browser. These are the markers that
+# actually mean "this module reaches the client bundle".
+_CLIENT_PATH_RE = re.compile(
+    r"(^|/)(components?|client|browser|ui|widgets?|public)/"
+    r"|\.client\.[tj]sx?$"
+    r"|(^|/)pages/(?!api/)",
+    re.IGNORECASE,
+)
+_USE_CLIENT_RE = re.compile(r"""^\s*["']use client["']""", re.MULTILINE)
+
+
+def _is_client_importable(path: str, text: str = "") -> bool:
+    """Whether `path` plausibly ships to the browser. `text` is the file's
+    post-commit content, so an explicit `"use client"` directive counts even
+    when the path alone says nothing."""
     if Path(path).suffix.lower() not in _CLIENT_FILE_EXT:
         return False
     posix = path.replace("\\", "/")
+    if _TEST_PATH_RE.search(posix):
+        return False
     if _SERVER_ONLY_PATH_RE.search(posix):
         return False
     if posix.startswith("api/") or "/api/" in posix:
         return False
-    return True
+    return bool(_USE_CLIENT_RE.search(text) or _CLIENT_PATH_RE.search(posix))
 
 
 def _finding(delta: CommitDelta, file: FileDelta, before: str, after: str, impact: str) -> Finding:
@@ -216,7 +287,7 @@ def detect(delta: CommitDelta) -> list[Finding]:
                 )
             )
 
-        if _is_client_importable(f.path):
+        if _is_client_importable(f.path, f.after):
             for name, value in _newly_inlined_secrets(f.before, f.after):
                 findings.append(
                     _finding(

@@ -114,6 +114,26 @@ def test_no_unsupported_language_gets_an_ast():
                 assert f.ast_after is None
 
 
+def test_cleanup_removes_read_only_files(tmp_path):
+    # git marks objects and pack files read-only, and Windows refuses to
+    # unlink a read-only file — so a naive rmtree leaks an entire scratch
+    # clone per repository once org mode starts cloning dozens of them.
+    import os
+    import stat
+
+    from ratchet.extract import cleanup
+
+    scratch = tmp_path / "clone"
+    (scratch / "objects").mkdir(parents=True)
+    blob = scratch / "objects" / "deadbeef"
+    blob.write_text("object", encoding="utf-8")
+    os.chmod(blob, stat.S_IREAD)
+
+    cleanup(scratch)
+
+    assert not scratch.exists()
+
+
 def _fixtures_snapshot() -> str:
     # A content hash of every tracked-or-not file under fixtures/, excluding
     # nested .git dirs — mirrors guard.sh's own hash_path so this test

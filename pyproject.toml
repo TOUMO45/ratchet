@@ -1,0 +1,26 @@
+# Packaging only — this adds no dependency that wasn't already installed and
+# in use (CLAUDE.md rule 5); it just declares them and puts the `ratchet`
+# command on PATH so `ratchet scan-org <url>` works as documented.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ratchet"
+version = "0.1.0"
+description = "Find security controls that were removed to silence an error, and rank what is still open today."
+requires-python = ">=3.11"
+dependencies = [
+    "GitPython>=3.1",
+    "tree-sitter>=0.23",
+    "tree-sitter-python>=0.23",
+    "tree-sitter-javascript>=0.23",
+    "tree-sitter-typescript>=0.23",
+    "tree-sitter-sql>=0.3",
+]
+
+[project.scripts]
+ratchet = "ratchet.cli:main"
+
+[tool.setuptools]
+packages = ["ratchet", "ratchet.rules"]

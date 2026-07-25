@@ -24,7 +24,19 @@ from ratchet.findings import Finding
 RULE_ID = "R1"
 SEVERITY = "critical"
 
-_POLICY_RE = re.compile(r'create\s+policy\s+["\']([^"\']+)["\']', re.IGNORECASE)
+# Postgres accepts a quoted or a bare identifier for a policy name; both
+# spellings have to resolve to the same name or a `drop "X" / create X` pair
+# looks like a removal when it is one statement re-declaring the other.
+_POLICY_NAME = r"""(?:"([^"]+)"|'([^']+)'|([A-Za-z_][\w$]*))"""
+_POLICY_RE = re.compile(rf"create\s+policy\s+{_POLICY_NAME}", re.IGNORECASE)
+_DROP_POLICY_NAMED_RE = re.compile(
+    rf"drop\s+policy\s+(?:if\s+exists\s+)?{_POLICY_NAME}", re.IGNORECASE
+)
+
+
+def _policy_name(match: re.Match) -> str:
+    """The name from whichever of the quoted/bare alternatives matched."""
+    return next(g for g in match.groups()[:3] if g is not None)
 _USING_RE = re.compile(r"using\s*\(", re.IGNORECASE)
 _DISABLE_RLS_RE = re.compile(r"\bdisable\s+row\s+level\s+security\b", re.IGNORECASE)
 _DROP_POLICY_RE = re.compile(r"\bdrop\s+policy\b", re.IGNORECASE)
@@ -37,8 +49,30 @@ def _extract_policies(sql: str) -> dict[str, str]:
     for m in _POLICY_RE.finditer(sql):
         end = sql.find(";", m.end())
         stmt = sql[m.start() : end + 1] if end != -1 else sql[m.start() :]
-        policies[m.group(1)] = stmt
+        policies[_policy_name(m)] = stmt
     return policies
+
+
+def _dropped_without_replacement(before: str, after: str) -> list[re.Match]:
+    """Newly-introduced `drop policy X` statements where X is *not* created
+    again in the same file.
+
+    `drop policy if exists "p"; create policy "p" ...` is the standard idiom
+    for making a migration re-runnable — the policy exists, with the same
+    predicate, the moment the script finishes. Treating that pair as a
+    removal is how a re-declaration gets reported as a critical regression,
+    which is exactly what it did on a real repository.
+    """
+    recreated = set(_extract_policies(after))
+    already_dropped = {_policy_name(m) for m in _DROP_POLICY_NAMED_RE.finditer(before)}
+
+    hits: list[re.Match] = []
+    for m in _DROP_POLICY_NAMED_RE.finditer(after):
+        name = _policy_name(m)
+        if name in already_dropped or name in recreated:
+            continue
+        hits.append(m)
+    return hits
 
 
 def _using_clause(statement: str) -> str | None:
@@ -149,14 +183,17 @@ def detect(delta: CommitDelta) -> list[Finding]:
                 )
             )
 
-        if m := _newly_introduced(_DROP_POLICY_RE, f.before, f.after):
+        for m in _dropped_without_replacement(f.before, f.after):
             findings.append(
                 _finding(
                     delta,
                     f,
-                    before="(policy existed)",
+                    before=f'(policy "{_policy_name(m)}" existed)',
                     after=_matched_line(f.after, m),
-                    impact=f"A row-level-security policy was dropped in {f.path}, removing whatever access restriction it enforced.",
+                    impact=(
+                        f'Row-level-security policy "{_policy_name(m)}" was dropped in {f.path} '
+                        "and not re-created, removing the access restriction it enforced."
+                    ),
                 )
             )
 

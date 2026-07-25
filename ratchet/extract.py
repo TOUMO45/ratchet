@@ -16,8 +16,11 @@ phases (P2 rules, P3 correlation, P4 prosecutor) consume.
 from __future__ import annotations
 
 import datetime as dt
+import os
+import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,9 +42,13 @@ _EXTENSION_LANGUAGE = {
     ".sql": "sql",
 }
 
-# Populated lazily on first use so importing this module never requires the
-# tree-sitter language packages unless a parse is actually attempted.
-_PARSERS: dict[str, Parser] = {}
+# Parsers are built lazily on first use (so importing this module never
+# requires the tree-sitter language packages unless a parse is attempted) and
+# held per thread: a tree-sitter `Parser` carries parse state and is not safe
+# to share between threads, which org mode does when it scans repositories in
+# parallel. `Language` objects are immutable and are rebuilt per thread too,
+# which costs nothing measurable next to a clone.
+_PARSER_STATE = threading.local()
 
 
 def _build_parsers() -> dict[str, Parser]:
@@ -60,6 +67,14 @@ def _build_parsers() -> dict[str, Parser]:
     return {name: Parser(Language(grammar)) for name, grammar in grammars.items()}
 
 
+def _parsers() -> dict[str, Parser]:
+    parsers = getattr(_PARSER_STATE, "parsers", None)
+    if parsers is None:
+        parsers = _build_parsers()
+        _PARSER_STATE.parsers = parsers
+    return parsers
+
+
 def detect_language(path: str | None) -> str | None:
     if not path:
         return None
@@ -73,9 +88,7 @@ def parse_ast(content: str | None, language: str | None) -> Tree | None:
     ERROR nodes)."""
     if content is None or language is None:
         return None
-    if not _PARSERS:
-        _PARSERS.update(_build_parsers())
-    parser = _PARSERS.get(language)
+    parser = _parsers().get(language)
     if parser is None:
         return None
     return parser.parse(content.encode("utf-8", errors="replace"))
@@ -179,11 +192,20 @@ def _file_deltas_for_commit(commit: "git.Commit", parent: "git.Commit | None") -
     return deltas
 
 
-def walk_repo(repo_path: str | Path) -> list[CommitDelta]:
+def walk_repo(repo_path: str | Path, max_commits: int | None = None) -> list[CommitDelta]:
     """Walk a git repository oldest -> newest, emitting one CommitDelta per
-    commit on the current HEAD. Read-only: issues no writes to repo_path."""
+    commit on the current HEAD. Read-only: issues no writes to repo_path.
+
+    `max_commits` bounds the walk to the newest N commits (still emitted
+    oldest -> newest) so a single huge repository can't stall an org scan.
+    The clone is still complete, so every emitted commit is diffed against
+    its real parent; only older history is left unexamined. Default None =
+    full history, which is what every fixture/eval path uses.
+    """
     repo = git.Repo(str(repo_path))
     commits = list(repo.iter_commits("HEAD", reverse=True))
+    if max_commits is not None and len(commits) > max_commits:
+        commits = commits[-max_commits:]
 
     deltas: list[CommitDelta] = []
     for commit in commits:
@@ -217,24 +239,79 @@ def verify_parent_chain(deltas: list[CommitDelta]) -> bool:
 
 # --- read-only cloning of real target repos -----------------------------
 
-def clone_read_only(url: str, work_dir: Path | None = None) -> Path:
+def clone_read_only(url: str, work_dir: Path | None = None, timeout: float | None = None) -> Path:
     """Clone `url` into a scratch directory for reading only. Never pushes,
     never writes back to the source. Caller owns cleanup of the returned
-    path (see `cleanup`)."""
+    path (see `cleanup`).
+
+    With `timeout` (seconds) the clone is run as a plain `git clone`
+    subprocess so it can actually be killed when it overruns — GitPython's
+    `kill_after_timeout` is documented as a no-op both under `as_process`
+    (which `Repo.clone_from` uses internally) and on Windows, so it cannot
+    bound an org scan. Both paths run the same read-only `git clone` and
+    return the same layout; only the timeout capability differs.
+    Raises `subprocess.TimeoutExpired` on overrun and `RuntimeError` on a
+    clone failure.
+    """
     base = work_dir or Path(tempfile.gettempdir()) / "ratchet-work"
     base.mkdir(parents=True, exist_ok=True)
     name = url.rstrip("/").rsplit("/", 1)[-1]
     if name.endswith(".git"):
         name = name[:-4]
     target = base / f"{name}-{uuid.uuid4().hex[:8]}"
-    git.Repo.clone_from(url, target)
+
+    if timeout is None:
+        git.Repo.clone_from(url, target)
+        return target
+
+    # Public read only: prompting is disabled outright so a repository that
+    # has gone private/404 fails fast instead of blocking on a credential
+    # prompt that no one is there to answer.
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",
+        "GCM_INTERACTIVE": "never",
+    }
+    proc = subprocess.run(
+        ["git", "clone", "--quiet", "--", url, str(target)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git clone failed ({proc.returncode}): {proc.stderr.strip()[:400]}")
     return target
 
 
+def _force_writable(func: Any, target: Any, _exc: Any) -> None:
+    """rmtree error handler: git marks objects and pack files read-only, and
+    on Windows a read-only file cannot be unlinked. Clear the bit and retry
+    once, then give up quietly — a leftover scratch clone must never fail a
+    scan, but silently leaking one per repository (which `ignore_errors`
+    did) is not acceptable either once org mode clones dozens of them."""
+    import os
+    import stat
+
+    try:
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+    except Exception:
+        pass
+
+
 def cleanup(path: Path) -> None:
+    """Delete a scratch clone. Best-effort by design; never raises."""
     import shutil
 
-    shutil.rmtree(path, ignore_errors=True)
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_force_writable)
+        else:  # onexc was added in 3.12; onerror is the 3.11 spelling
+            shutil.rmtree(path, onerror=_force_writable)
+    except Exception:
+        pass
 
 
 # --- manual CLI: `python -m ratchet.extract <repo-path-or-url>` ---------
