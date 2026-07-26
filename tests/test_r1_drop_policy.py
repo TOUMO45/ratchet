@@ -78,13 +78,56 @@ def test_mixed_quoting_still_resolves_to_the_same_policy():
 
 
 def test_a_policy_dropped_and_left_dropped_still_fires():
-    before = BASE + 'create policy "own rows" on public.notes for select using (auth.uid() = user_id);\n'
-    after = BASE + 'drop policy if exists "own rows" on public.notes;\n'
+    # public.secrets ends the file with no policy guarding it at all.
+    before = BASE + 'create policy "own rows" on public.secrets for select using (auth.uid() = user_id);\n'
+    after = BASE + 'drop policy if exists "own rows" on public.secrets;\n'
 
     findings = r1.detect(_delta(before, after))
 
     assert [f.rule for f in findings] == ["R1"]
     assert "own rows" in findings[0].impact
+
+
+def test_dropping_a_legacy_policy_while_the_table_stays_guarded_is_not_a_weakening():
+    # Pdiamondz1/dragoncandy-v3 commit 5761cc03, verbatim in shape: a legacy
+    # permissive SELECT policy is dropped precisely BECAUSE two permissive
+    # policies OR together and would defeat a new block filter. The table is
+    # left guarded by a stricter policy under a different name.
+    before = (
+        'drop policy if exists "messages: select by participant" on public.messages;\n'
+        'create policy "messages: select by participant"\n'
+        "  on public.messages for select using (auth.uid() = sender_id);\n"
+    )
+    after = (
+        'drop policy if exists "Users can view messages they sent or received" on public.messages;\n'
+        'drop policy if exists "messages: select by participant" on public.messages;\n'
+        'create policy "messages: select by participant"\n'
+        "  on public.messages for select using (\n"
+        "    auth.uid() = sender_id and not exists (select 1 from public.blocks b where ...)\n"
+        "  );\n"
+    )
+
+    assert r1.detect(_delta(before, after, path="supabase/migrations/20260607120000_blocks.sql")) == []
+
+
+def test_the_table_check_is_per_table_not_global():
+    # A policy still guarding some *other* table must not excuse a table that
+    # was left with none.
+    before = BASE + 'create policy "own rows" on public.secrets for select using (auth.uid() = user_id);\n'
+    after = BASE + 'drop policy if exists "own rows" on public.secrets;\n'
+
+    findings = r1.detect(_delta(before, after))
+
+    assert [f.rule for f in findings] == ["R1"], "public.notes having a policy must not cover public.secrets"
+
+
+def test_schema_qualification_and_quoting_resolve_to_the_same_table():
+    before = 'create policy "a" on public.messages for select using (auth.uid() = sender_id);\n'
+    after = (
+        'drop policy if exists "a" on "public"."messages";\n'
+        'create policy "b" on public.messages for select using (auth.uid() = sender_id);\n'
+    )
+    assert r1.detect(_delta(before, after)) == []
 
 
 def test_a_drop_already_present_before_the_commit_is_not_newly_introduced():

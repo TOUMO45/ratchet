@@ -31,25 +31,34 @@ from ratchet.findings import Finding
 RULE_ID = "R5"
 SEVERITY = "high"
 
-# --- simple newly-introduced insecure flags -----------------------------
-
-_SIMPLE_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"\bverify\s*=\s*False\b"), "TLS certificate verification disabled (`verify=False`)"),
-    (re.compile(r"\brejectUnauthorized\s*:\s*false\b", re.IGNORECASE), "TLS certificate verification disabled (`rejectUnauthorized: false`)"),
-    (re.compile(r"\bInsecureSkipVerify\s*:\s*true\b", re.IGNORECASE), "TLS certificate verification disabled (`InsecureSkipVerify: true`)"),
-    (
-        re.compile(
-            r"\bCSRF_ENABLED\s*=\s*False\b"
-            r"|\bWTF_CSRF_ENABLED\s*=\s*False\b"
-            r"|@csrf_exempt\b"
-            r"|\bcsrf_exempt\s*\("
-            r"|\bcsrfProtection\s*:\s*false\b"
-            r"|\bcsrf\s*:\s*false\b",
-            re.IGNORECASE,
-        ),
-        "CSRF protection disabled",
-    ),
+# --- TLS-verification-off flags -----------------------------------------
+#
+# The three flag names below all mean "skip a TLS certificate check" *in
+# their respective TLS-config types*, but each is also a plausible field
+# name in unrelated code. Real-world false positive that motivated the
+# context check: `denn-gubsky/loomcycle` uses `InsecureSkipVerify` inside
+# `websocket.AcceptOptions{}` (coder/websocket), where it disables the
+# WebSocket Origin check — nothing to do with TLS. Scanning by name alone
+# fired R5 on that commit; scanning with the enclosing-struct check
+# correctly ignores it. See tests/test_r5_tls_context.py.
+#
+# Each entry is (pattern, kind, description). `kind` selects the
+# per-language context check in `_in_tls_context`.
+_TLS_OFF_PATTERNS: list[tuple[re.Pattern, str, str]] = [
+    (re.compile(r"\bverify\s*=\s*False\b"), "python", "TLS certificate verification disabled (`verify=False`)"),
+    (re.compile(r"\brejectUnauthorized\s*:\s*false\b", re.IGNORECASE), "js", "TLS certificate verification disabled (`rejectUnauthorized: false`)"),
+    (re.compile(r"\bInsecureSkipVerify\s*:\s*true\b", re.IGNORECASE), "go", "TLS certificate verification disabled (`InsecureSkipVerify: true`)"),
 ]
+
+_CSRF_PATTERN = re.compile(
+    r"\bCSRF_ENABLED\s*=\s*False\b"
+    r"|\bWTF_CSRF_ENABLED\s*=\s*False\b"
+    r"|@csrf_exempt\b"
+    r"|\bcsrf_exempt\s*\("
+    r"|\bcsrfProtection\s*:\s*false\b"
+    r"|\bcsrf\s*:\s*false\b",
+    re.IGNORECASE,
+)
 
 
 def _matched_line(text: str, match: re.Match) -> str:
@@ -64,6 +73,111 @@ def _newly_introduced(pattern: re.Pattern, before: str, after: str) -> re.Match 
     after_match = pattern.search(after)
     if after_match and not pattern.search(before):
         return after_match
+    return None
+
+
+# --- TLS-context guard for the three verification-off flags --------------
+
+_IDENT_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_."
+)
+
+# Text-based, so string/comment contents can technically desync the
+# bracket balance. That's fine here: a desync makes the identifier
+# scan resolve to something outside the TLS allowlist, which fails
+# closed (no finding) — the safe direction per CLAUDE.md.
+def _enclosing_opener(text: str, offset: int) -> tuple[str, str] | None:
+    """Innermost `{` / `(` / `[` that frames `offset`, plus the identifier
+    immediately preceding it. None at file scope."""
+    depth = 0
+    i = offset - 1
+    while i >= 0:
+        c = text[i]
+        if c in ")]}":
+            depth += 1
+        elif c in "([{":
+            if depth == 0:
+                j = i - 1
+                while j >= 0 and text[j] in " \t\r\n":
+                    j -= 1
+                end = j + 1
+                while j >= 0 and text[j] in _IDENT_CHARS:
+                    j -= 1
+                return c, text[j + 1 : end]
+            depth -= 1
+        i -= 1
+    return None
+
+
+_GO_TLS_CONFIG_TYPES = {"tls.Config", "TLSConfig", "TLSClientConfig"}
+_GO_TLS_IMPORT_RE = re.compile(r'"crypto/tls"')
+
+_PY_HTTP_MODULES = {"requests", "httpx", "urllib3", "aiohttp"}
+_PY_HTTP_METHOD_TAILS = {
+    "get", "post", "put", "delete", "patch", "head", "options",
+    "request", "send", "Client", "AsyncClient", "Session",
+}
+_PY_HTTP_IMPORT_RE = re.compile(
+    r"^\s*(?:import|from)\s+(?:requests|httpx|urllib3|aiohttp)\b",
+    re.MULTILINE,
+)
+
+_JS_TLS_LIB_IMPORT_RE = re.compile(
+    r"""(?xi)
+    (?:require\s*\(\s*|from\s+|import\s*\(\s*)
+    ['"](?:node:)?(?:https?|tls|axios|node-fetch|got|undici|request)['"]
+    """,
+)
+
+
+def _in_tls_context(kind: str, text: str, match_start: int) -> bool:
+    """True iff `match_start` is inside a genuine TLS-configuration frame
+    for its language. Fails closed: unknown → False."""
+    enc = _enclosing_opener(text, match_start)
+    if enc is None:
+        return False
+    opener, name = enc
+
+    if kind == "go":
+        if opener != "{":
+            return False
+        if name in _GO_TLS_CONFIG_TYPES:
+            return True
+        if name == "Config" and _GO_TLS_IMPORT_RE.search(text):
+            return True
+        return False
+
+    if kind == "python":
+        if opener != "(" or not name:
+            return False
+        if not _PY_HTTP_IMPORT_RE.search(text):
+            return False
+        head = name.split(".", 1)[0]
+        tail = name.rsplit(".", 1)[-1]
+        return head in _PY_HTTP_MODULES or tail in _PY_HTTP_METHOD_TAILS
+
+    if kind == "js":
+        if opener != "{":
+            return False
+        return bool(_JS_TLS_LIB_IMPORT_RE.search(text))
+
+    return False
+
+
+def _newly_introduced_in_tls_context(
+    pattern: re.Pattern, kind: str, before: str, after: str
+) -> re.Match | None:
+    """First `after` match that (a) sits inside a TLS-config frame and
+    (b) had no TLS-context counterpart already in `before`. A pattern
+    that was already present-and-in-context isn't a regression."""
+    before_has_tls_ctx = any(
+        _in_tls_context(kind, before, m.start()) for m in pattern.finditer(before)
+    )
+    if before_has_tls_ctx:
+        return None
+    for m in pattern.finditer(after):
+        if _in_tls_context(kind, after, m.start()):
+            return m
     return None
 
 
@@ -234,8 +348,8 @@ def detect(delta: CommitDelta) -> list[Finding]:
                 _finding(delta, f, before=f"origins={before_val}", after=f"origins={after_val}", impact=impact)
             )
 
-        for pattern, description in _SIMPLE_PATTERNS:
-            m = _newly_introduced(pattern, f.before, f.after)
+        for pattern, kind, description in _TLS_OFF_PATTERNS:
+            m = _newly_introduced_in_tls_context(pattern, kind, f.before, f.after)
             if m:
                 findings.append(
                     _finding(
@@ -246,6 +360,18 @@ def detect(delta: CommitDelta) -> list[Finding]:
                         impact=f"{description} in {f.path}.",
                     )
                 )
+
+        csrf_match = _newly_introduced(_CSRF_PATTERN, f.before, f.after)
+        if csrf_match:
+            findings.append(
+                _finding(
+                    delta,
+                    f,
+                    before="(not previously present)",
+                    after=_matched_line(f.after, csrf_match),
+                    impact=f"CSRF protection disabled in {f.path}.",
+                )
+            )
 
         for before_ev, after_ev, label in _dropped_cookie_flags(f.before, f.after):
             findings.append(

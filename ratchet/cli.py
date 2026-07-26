@@ -88,6 +88,16 @@ def _add_scan_org(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--quiet", action="store_true", help="suppress per-repository progress")
 
 
+def _add_serve(subparsers: argparse._SubParsersAction) -> None:
+    p = subparsers.add_parser(
+        "serve",
+        help="run the local web interface (timeline + decay curve + finding detail)",
+    )
+    p.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, local only)")
+    p.add_argument("--port", type=int, default=8000, help="port (default 8000)")
+    p.add_argument("--reload", action="store_true", help="reload on source changes (development)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ratchet",
@@ -95,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command")
     _add_scan_org(subparsers)
+    _add_serve(subparsers)
     return parser
 
 
@@ -144,6 +155,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "scan-org":
         return _run_scan_org(args)
+
+    if args.command == "serve":
+        from ratchet.server import serve
+
+        serve(host=args.host, port=args.port, reload=args.reload)
+        return 0
 
     parser.print_help()
     return 1

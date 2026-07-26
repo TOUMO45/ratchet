@@ -17,6 +17,12 @@ class Cause:
     signal_source: str
     delta_seconds: int
     confidence: float
+    # True when the weakening commit's *own* message carries the signal —
+    # the author said why in the same commit that removed the control, so
+    # `linked_commit` is the finding's own commit and `delta_seconds` is 0.
+    # False is the cross-commit case the schema example describes: an
+    # earlier error commit linked by time.
+    self_confessed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -25,6 +31,7 @@ class Cause:
             "signal_source": self.signal_source,
             "delta_seconds": self.delta_seconds,
             "confidence": self.confidence,
+            "self_confessed": self.self_confessed,
         }
 
 

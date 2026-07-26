@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ratchet.correlate import correlate
+from ratchet.decay import decay_series, decay_summary
 from ratchet.extract import CommitDelta, cleanup, clone_read_only, walk_repo
 from ratchet.findings import Finding
 from ratchet.github_api import (
@@ -157,6 +158,9 @@ class RepoScan:
     # commits only. Kept here rather than on Finding because the finding
     # schema is frozen (CLAUDE.md) and changing it is a human decision.
     cause_messages: dict[str, str] = field(default_factory=dict)
+    # Security score per commit, oldest -> newest (ratchet.decay). One point
+    # per walked commit; the UI plots it as the decay curve.
+    decay: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _load_detectors() -> dict[str, Callable[[CommitDelta], list[Finding]]]:
@@ -177,6 +181,40 @@ def _first_line(message: str) -> str:
     return " ".join(line.split())[:160]
 
 
+def _analyse(scan: RepoScan, repo_path: Path, max_commits: int | None, now: dt.datetime) -> None:
+    """The pipeline itself, against an already-available checkout.
+
+    Split out from `scan_repository` so a local repository (the frozen
+    fixture, or any path the operator already has on disk) goes through the
+    identical path a cloned target does — same rules, same correlation, same
+    still-present re-check. A second, parallel implementation for local paths
+    is exactly how a demo drifts away from what the eval harness grades.
+
+    Read-only on `repo_path`: walks history and reads blobs, nothing else.
+    """
+    deltas = walk_repo(repo_path, max_commits=max_commits)
+    scan.commits_scanned = len(deltas)
+    if not deltas:
+        scan.error = "empty repository (no commits)"
+        return
+
+    detectors = _load_detectors()
+    findings = [f for d in deltas for detect in detectors.values() for f in detect(d)]
+
+    correlate(findings, deltas)
+    check_still_present(findings, repo_path)
+
+    messages = {d.sha: _first_line(d.message) for d in deltas}
+    scan.cause_messages = {
+        f.cause.linked_commit: messages.get(f.cause.linked_commit, "")
+        for f in findings
+        if f.cause is not None
+    }
+    scan.findings = findings
+    scan.activity = repo_activity(deltas, now)
+    scan.decay = decay_series(deltas, findings)
+
+
 def scan_repository(
     repo: RepoInfo,
     *,
@@ -195,26 +233,7 @@ def scan_repository(
 
     try:
         clone_path = clone_read_only(repo.clone_url, work_dir=work_dir, timeout=clone_timeout)
-        deltas = walk_repo(clone_path, max_commits=max_commits)
-        scan.commits_scanned = len(deltas)
-        if not deltas:
-            scan.error = "empty repository (no commits)"
-            return scan
-
-        detectors = _load_detectors()
-        findings = [f for d in deltas for detect in detectors.values() for f in detect(d)]
-
-        correlate(findings, deltas)
-        check_still_present(findings, clone_path)
-
-        messages = {d.sha: _first_line(d.message) for d in deltas}
-        scan.cause_messages = {
-            f.cause.linked_commit: messages.get(f.cause.linked_commit, "")
-            for f in findings
-            if f.cause is not None
-        }
-        scan.findings = findings
-        scan.activity = repo_activity(deltas, now)
+        _analyse(scan, clone_path, max_commits, now)
     except Exception as exc:  # noqa: BLE001 - one repo must never abort the org scan
         scan.error = f"{type(exc).__name__}: {str(exc).strip()[:300]}"
         if log:
@@ -222,6 +241,63 @@ def scan_repository(
     finally:
         if clone_path is not None:
             cleanup(clone_path)
+        scan.duration_seconds = round(time.monotonic() - started, 1)
+
+    return scan
+
+
+def local_repo_info(repo_path: Path) -> RepoInfo:
+    """A RepoInfo standing in for a repository already on disk.
+
+    `html_url` is deliberately empty: there is no GitHub page to link a local
+    commit to, and `_commit_url` already degrades to "" rather than inventing
+    one.
+    """
+    return RepoInfo(
+        name=repo_path.name,
+        full_name=repo_path.name,
+        html_url="",
+        clone_url=str(repo_path),
+        default_branch="HEAD",
+        fork=False,
+        archived=False,
+        disabled=False,
+        private=False,
+        size_kb=None,
+        stargazers=0,
+        pushed_at=None,
+        description=f"local repository at {repo_path}",
+    )
+
+
+def scan_local_repository(
+    repo_path: str | Path,
+    *,
+    max_commits: int | None = None,
+    now: dt.datetime | None = None,
+    log: Callable[[str], None] | None = None,
+) -> RepoScan:
+    """Scan a git repository already on disk — no clone, no cleanup.
+
+    The path is never written to and never deleted. That distinction matters
+    for one caller in particular: the frozen fixture is READ-ONLY (CLAUDE.md
+    rule 1), so it must go through a code path that has no `cleanup()` in it
+    at all rather than one that merely happens not to reach it.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    started = time.monotonic()
+    path = Path(repo_path)
+    scan = RepoScan(repo=local_repo_info(path))
+
+    try:
+        if not (path / ".git").exists() and not (path / "HEAD").exists():
+            raise ValueError(f"not a git repository: {path}")
+        _analyse(scan, path, max_commits, now)
+    except Exception as exc:  # noqa: BLE001 - same contract as scan_repository
+        scan.error = f"{type(exc).__name__}: {str(exc).strip()[:300]}"
+        if log:
+            log(f"  ! {path}: {scan.error}")
+    finally:
         scan.duration_seconds = round(time.monotonic() - started, 1)
 
     return scan
@@ -257,6 +333,11 @@ def cause_line(finding: Finding, message: str = "") -> str:
         return "no error signal within the correlation window"
     cause = finding.cause
     subject = f' "{message}"' if message else ""
+    if cause.self_confessed:
+        return (
+            f"self-confessed: the weakening commit's own message{subject} "
+            f"says {cause.signal!r} (confidence {cause.confidence})"
+        )
     return (
         f'{cause.signal!r} in {cause.linked_commit[:10]}{subject}, '
         f"{cause.delta_seconds}s before the weakening (confidence {cause.confidence})"
@@ -302,6 +383,114 @@ def build_leads(scans: list[RepoScan], now: dt.datetime) -> list[dict[str, Any]]
     for i, lead in enumerate(leads, start=1):
         lead["rank"] = i
     return leads
+
+
+def _repo_entry(scan: RepoScan) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "repo": scan.repo.full_name,
+        "url": scan.repo.html_url,
+        "commits_scanned": scan.commits_scanned,
+        "activity_365d": scan.activity,
+        "findings": len(scan.findings),
+        "duration_seconds": scan.duration_seconds,
+        "error": scan.error,
+    }
+    # The decay series is serialised only for repositories that actually
+    # regressed. A clean repository's curve is a flat line at 100 carrying no
+    # information, and an org scan of 20 repos x 1500 commits would otherwise
+    # put ~30k meaningless points into the report file.
+    if scan.decay and scan.findings:
+        entry["decay"] = scan.decay
+        entry["decay_summary"] = decay_summary(scan.decay)
+    return entry
+
+
+def build_report(
+    *,
+    owner: str,
+    org_url: str,
+    targets: list[str],
+    scans: list[RepoScan],
+    now: dt.datetime,
+    duration_seconds: float,
+    search_query: str | None = None,
+    commit_search_query: str | None = None,
+    authenticated: bool = False,
+    options: dict[str, Any] | None = None,
+    repos_public: int | None = None,
+    skipped: list[dict[str, str]] | None = None,
+    only_live: bool = False,
+) -> dict[str, Any]:
+    """Assemble the report dict that `--json`, the table renderer and the web
+    UI all consume. One builder, so every entry point produces the same shape
+    — a saved report and a live scan are then the same object to the UI."""
+    skipped = skipped or []
+    leads = build_leads(scans, now)
+    if only_live:
+        leads = [l for l in leads if l["still_present"]]
+
+    failed = [{"repo": s.repo.full_name, "error": s.error} for s in scans if s.error]
+
+    return {
+        "org": owner,
+        "org_url": org_url,
+        "targets": targets,
+        "search_query": search_query,
+        "commit_search_query": commit_search_query,
+        "scanned_at": now.isoformat(),
+        "duration_seconds": round(duration_seconds, 1),
+        "authenticated": authenticated,
+        "options": options or {},
+        "ranking": {
+            "formula": "severity_weight x still_present x recency x log(activity + 1)",
+            "severity_weight": SEVERITY_WEIGHT,
+            "still_present_multiplier": STILL_PRESENT_MULTIPLIER,
+            "recency_half_life_days": RECENCY_HALF_LIFE_DAYS,
+            "recency_floor": RECENCY_FLOOR,
+            "activity_window_days": ACTIVITY_WINDOW_DAYS,
+        },
+        "repos_public": len(scans) if repos_public is None else repos_public,
+        "repos_scanned": len([s for s in scans if not s.error]),
+        "repos_failed": failed,
+        "repos_skipped": skipped,
+        "commits_scanned": sum(s.commits_scanned for s in scans),
+        "repos": [_repo_entry(s) for s in scans],
+        "leads": leads,
+    }
+
+
+def scan_local(
+    repo_path: str | Path,
+    *,
+    max_commits: int | None = None,
+    only_live: bool = False,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Scan one on-disk repository and return the standard report dict.
+
+    This is repo mode against a path — what the UI uses to scan the frozen
+    fixture, and what anyone with a checkout already handy can use to avoid a
+    re-clone. Read-only throughout; the path is never modified or deleted.
+    """
+    started = time.monotonic()
+    now = dt.datetime.now(dt.timezone.utc)
+    path = Path(repo_path)
+
+    log(f"scan {path} - local repository, read-only, no clone")
+    scan = scan_local_repository(path, max_commits=max_commits, now=now, log=log)
+    log(_progress_line(1, 1, scan))
+
+    return build_report(
+        owner=scan.repo.full_name,
+        org_url=str(path),
+        targets=[str(path)],
+        scans=[scan],
+        now=now,
+        duration_seconds=time.monotonic() - started,
+        options={"local_path": str(path), "max_commits": max_commits, "only_live": only_live},
+        repos_public=1,
+        only_live=only_live,
+    )
 
 
 def scan_org(
@@ -417,22 +606,22 @@ def scan_org(
             log(_progress_line(done, len(queue), scan))
 
     scans.sort(key=lambda s: s.repo.full_name)
-    leads = build_leads(scans, now)
-    if only_live:
-        leads = [l for l in leads if l["still_present"]]
 
-    failed = [{"repo": s.repo.full_name, "error": s.error} for s in scans if s.error]
-
-    return {
-        "org": owner,
-        "org_url": f"https://github.com/{owner}" if targets else f"search: {search_query}",
-        "targets": targets,
-        "search_query": search_query,
-        "commit_search_query": commit_search_query,
-        "scanned_at": now.isoformat(),
-        "duration_seconds": round(time.monotonic() - started_wall, 1),
-        "authenticated": bool(token),
-        "options": {
+    return build_report(
+        owner=owner,
+        org_url=(
+            f"https://github.com/{owner}"
+            if targets
+            else f"search: {search_query or commit_search_query}"
+        ),
+        targets=targets,
+        scans=scans,
+        now=now,
+        duration_seconds=time.monotonic() - started_wall,
+        search_query=search_query,
+        commit_search_query=commit_search_query,
+        authenticated=bool(token),
+        options={
             "include_forks": include_forks,
             "include_archived": include_archived,
             "only_live": only_live,
@@ -441,33 +630,10 @@ def scan_org(
             "clone_timeout_seconds": clone_timeout,
             "jobs": jobs,
         },
-        "ranking": {
-            "formula": "severity_weight x still_present x recency x log(activity + 1)",
-            "severity_weight": SEVERITY_WEIGHT,
-            "still_present_multiplier": STILL_PRESENT_MULTIPLIER,
-            "recency_half_life_days": RECENCY_HALF_LIFE_DAYS,
-            "recency_floor": RECENCY_FLOOR,
-            "activity_window_days": ACTIVITY_WINDOW_DAYS,
-        },
-        "repos_public": len(repos),
-        "repos_scanned": len([s for s in scans if not s.error]),
-        "repos_failed": failed,
-        "repos_skipped": skipped,
-        "commits_scanned": sum(s.commits_scanned for s in scans),
-        "repos": [
-            {
-                "repo": s.repo.full_name,
-                "url": s.repo.html_url,
-                "commits_scanned": s.commits_scanned,
-                "activity_365d": s.activity,
-                "findings": len(s.findings),
-                "duration_seconds": s.duration_seconds,
-                "error": s.error,
-            }
-            for s in scans
-        ],
-        "leads": leads,
-    }
+        repos_public=len(repos),
+        skipped=skipped,
+        only_live=only_live,
+    )
 
 
 def _progress_line(done: int, total: int, scan: RepoScan) -> str:

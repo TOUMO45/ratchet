@@ -32,6 +32,27 @@ _POLICY_RE = re.compile(rf"create\s+policy\s+{_POLICY_NAME}", re.IGNORECASE)
 _DROP_POLICY_NAMED_RE = re.compile(
     rf"drop\s+policy\s+(?:if\s+exists\s+)?{_POLICY_NAME}", re.IGNORECASE
 )
+# `... ON [schema.]table` on either a drop or a create, so a drop can be
+# checked against what still guards the same table.
+_ON_TABLE_RE = re.compile(r"\s+on\s+((?:\"[^\"]+\"|[\w$]+)(?:\s*\.\s*(?:\"[^\"]+\"|[\w$]+))?)", re.IGNORECASE)
+
+
+def _table_after(text: str, pos: int) -> str | None:
+    """Normalized table name in the `ON ...` clause starting at `pos`."""
+    m = _ON_TABLE_RE.match(text, pos)
+    if not m:
+        return None
+    return re.sub(r"[\s\"]", "", m.group(1)).lower()
+
+
+def _tables_with_policies(sql: str) -> set[str]:
+    """Every table that still has a `create policy ... on <table>` in `sql`."""
+    tables: set[str] = set()
+    for m in _POLICY_RE.finditer(sql):
+        table = _table_after(sql, m.end())
+        if table:
+            tables.add(table)
+    return tables
 
 
 def _policy_name(match: re.Match) -> str:
@@ -57,19 +78,36 @@ def _dropped_without_replacement(before: str, after: str) -> list[re.Match]:
     """Newly-introduced `drop policy X` statements where X is *not* created
     again in the same file.
 
-    `drop policy if exists "p"; create policy "p" ...` is the standard idiom
-    for making a migration re-runnable — the policy exists, with the same
-    predicate, the moment the script finishes. Treating that pair as a
-    removal is how a re-declaration gets reported as a critical regression,
-    which is exactly what it did on a real repository.
+    Two real-world shapes are excluded, both observed on real repositories
+    and both previously reported as critical regressions:
+
+    1. `drop policy if exists "p"; create policy "p" ...` — the standard
+       idiom for making a migration re-runnable. The policy exists, with the
+       same predicate, the moment the script finishes.
+    2. A drop whose table is still guarded by some other policy created in
+       the same file. Dropping a *legacy* policy is routinely how a table
+       gets safer: two permissive policies on one table OR together, so
+       removing the looser one tightens access rather than loosening it.
+
+    The residual false negative is deliberate and precision-first (CLAUDE.md
+    rule 2, and the eval's precision==1.00 bar): dropping one of several
+    policies on a table is not reported, because deciding whether the
+    survivors are weaker is a semantic judgement that belongs to the
+    prosecutor (R2/R4), not to a text-matching rule. A policy whose
+    replacement is outright permissive is still caught — by the
+    `USING (true)` collapse path, which does not depend on this one.
     """
     recreated = set(_extract_policies(after))
+    still_guarded = _tables_with_policies(after)
     already_dropped = {_policy_name(m) for m in _DROP_POLICY_NAMED_RE.finditer(before)}
 
     hits: list[re.Match] = []
     for m in _DROP_POLICY_NAMED_RE.finditer(after):
         name = _policy_name(m)
         if name in already_dropped or name in recreated:
+            continue
+        table = _table_after(after, m.end())
+        if table is not None and table in still_guarded:
             continue
         hits.append(m)
     return hits
