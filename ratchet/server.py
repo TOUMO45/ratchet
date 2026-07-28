@@ -24,9 +24,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import threading
 import traceback
+import urllib.parse
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +39,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ratchet.findings import Cause, Finding
 from ratchet.orgscan import (
     DEFAULT_CLONE_TIMEOUT_SECONDS,
     DEFAULT_JOBS,
@@ -43,6 +47,13 @@ from ratchet.orgscan import (
     scan_local,
     scan_org,
 )
+
+# DataHub defaults — a local `datahub docker quickstart` puts GMS on :8080 and
+# the React UI on :9002. Both are overridable via environment so a remote
+# deployment can point the same button at a hosted DataHub without a code edit.
+DATAHUB_GMS = os.environ.get("RATCHET_DATAHUB_GMS", "http://localhost:8080")
+DATAHUB_UI = os.environ.get("RATCHET_DATAHUB_UI", "http://localhost:9002")
+DATAHUB_TOKEN = os.environ.get("RATCHET_DATAHUB_TOKEN") or None
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -175,6 +186,85 @@ def _run_scan(job: Job, request: ScanRequest) -> None:
 
 
 # ======================================================================
+# DataHub push helpers
+# ======================================================================
+
+
+def _lead_to_finding(lead: dict[str, Any]) -> Finding:
+    """Reconstruct a Finding from its serialised report shape.
+
+    The report dict is the canonical wire format between scan and UI, so
+    the sink's emit_scan runs against a rehydrated Finding rather than a
+    second lead-shaped path — one contract, not two.
+    """
+    cause_dict = lead.get("cause")
+    cause = None
+    if cause_dict:
+        cause = Cause(
+            linked_commit=str(cause_dict.get("linked_commit", "")),
+            signal=str(cause_dict.get("signal", "")),
+            signal_source=str(cause_dict.get("signal_source", "")),
+            delta_seconds=int(cause_dict.get("delta_seconds", 0) or 0),
+            confidence=float(cause_dict.get("confidence", 0.0) or 0.0),
+            self_confessed=bool(cause_dict.get("self_confessed", False)),
+        )
+    return Finding(
+        rule=str(lead.get("rule", "")),
+        severity=str(lead.get("severity", "")),
+        commit=str(lead.get("commit", "")),
+        timestamp=str(lead.get("timestamp", "")),
+        file=str(lead.get("file", "")),
+        before=str(lead.get("before", "") or ""),
+        after=str(lead.get("after", "") or ""),
+        impact=str(lead.get("impact", "") or ""),
+        verdict=str(lead.get("verdict", "confirmed") or "confirmed"),
+        cause=cause,
+        still_present=lead.get("still_present"),
+    )
+
+
+def _commit_meta_from_leads(leads: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Populate the sink's commit_meta from what the report actually carries.
+
+    The weakening commit only has a SHA + timestamp in the lead; the cause
+    commit additionally has a first-line message (``cause_commit_message``).
+    That is enough for the DataJob display name; the sink degrades to the
+    short SHA when a field is empty.
+    """
+    meta: dict[str, dict[str, str]] = {}
+    for lead in leads:
+        sha = str(lead.get("commit") or "")
+        if sha and sha not in meta:
+            meta[sha] = {
+                "sha": sha,
+                "message": "",
+                "author": "",
+                "timestamp": str(lead.get("timestamp") or ""),
+            }
+        cause = lead.get("cause") or {}
+        cause_sha = str(cause.get("linked_commit") or "")
+        if cause_sha and cause_sha not in meta:
+            meta[cause_sha] = {
+                "sha": cause_sha,
+                "message": str(lead.get("cause_commit_message") or ""),
+                "author": "",
+                "timestamp": "",
+            }
+    return meta
+
+
+def _datahub_dataset_url(repo: str) -> str:
+    """Deep link to the dataset page in the DataHub React UI.
+
+    DataHub URIs escape ``:`` and ``(``/``)`` inside URNs, so the whole URN
+    is percent-encoded once here rather than trusting whichever encoder the
+    browser picks first.
+    """
+    urn = f"urn:li:dataset:(urn:li:dataPlatform:ratchet,{repo},PROD)"
+    return f"{DATAHUB_UI}/dataset/{urllib.parse.quote(urn, safe='')}"
+
+
+# ======================================================================
 # App
 # ======================================================================
 
@@ -214,6 +304,92 @@ def create_app() -> FastAPI:
         if job is None:
             raise HTTPException(status_code=404, detail="no such job")
         return job.snapshot(since=max(0, since))
+
+    @app.post("/api/scan/{job_id}/push-datahub")
+    def push_to_datahub(job_id: str) -> dict[str, Any]:
+        """Emit the completed scan's findings to a running DataHub GMS.
+
+        Manual — triggered by the "Push to DataHub" button in the results
+        panel. Groups the report's leads by repo so an org-mode scan produces
+        one Dataset per repository (the sink's dedup + lineage story only
+        makes sense with a well-defined repo name). Returns the DataHub UI
+        URLs so the browser can link straight to what was just pushed.
+        """
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        with job.lock:
+            status = job.status
+            report = job.report
+        if status != "done" or not report:
+            raise HTTPException(
+                status_code=409,
+                detail=f"scan is {status}; wait for it to finish before pushing",
+            )
+
+        leads = report.get("leads") or []
+        if not leads:
+            raise HTTPException(
+                status_code=422,
+                detail="nothing to push — this scan produced no findings",
+            )
+
+        try:
+            from ratchet.sinks.datahub_sink import DatahubSink
+        except ImportError as exc:  # noqa: BLE001 - surfaces cleanly in UI
+            raise HTTPException(
+                status_code=500,
+                detail=f"datahub SDK is not installed on the server: {exc}",
+            ) from exc
+
+        try:
+            sink = DatahubSink(gms_server=DATAHUB_GMS, token=DATAHUB_TOKEN)
+            sink.test_connection()
+        except Exception as exc:  # noqa: BLE001 - GMS unreachable is a normal failure mode
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"could not reach DataHub GMS at {DATAHUB_GMS}: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+            ) from exc
+
+        by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for lead in leads:
+            repo = str(lead.get("repo") or "target")
+            by_repo[repo].append(lead)
+
+        emitted: list[dict[str, Any]] = []
+        try:
+            for repo, repo_leads in by_repo.items():
+                findings = [_lead_to_finding(l) for l in repo_leads]
+                meta = _commit_meta_from_leads(repo_leads)
+                sink.emit_scan(repo=repo, findings=findings, commit_meta=meta)
+                emitted.append(
+                    {
+                        "repo": repo,
+                        "findings": len(findings),
+                        "dataset_urn": (
+                            f"urn:li:dataset:(urn:li:dataPlatform:ratchet,{repo},PROD)"
+                        ),
+                        "dataset_url": _datahub_dataset_url(repo),
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001 - the emitter surface is broad
+            traceback.print_exc()
+            raise HTTPException(
+                status_code=502,
+                detail=f"emit failed: {type(exc).__name__}: {exc}",
+            ) from exc
+
+        return {
+            "ok": True,
+            "gms_server": DATAHUB_GMS,
+            "ui_server": DATAHUB_UI,
+            "total_findings": sum(e["findings"] for e in emitted),
+            "datasets": emitted,
+        }
 
     @app.get("/api/reports")
     def list_reports() -> dict[str, Any]:

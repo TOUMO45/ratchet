@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ratchet — security control regressions over time</title>
+<!-- Inlined so the page never issues a /favicon.ico request; a 404 in the
+     console is still a console error. -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f14'/%3E%3Cpath d='M6 10h20M6 16h14M6 22h8' stroke='%23f6543e' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="before-styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <div class="brand-text">
+      <h1>Ratchet</h1>
+      <p>Every other tool reports the current state. Ratchet reports the <em>trajectory</em>.</p>
+    </div>
+  </div>
+  <div class="topbar-meta">
+    <span class="rule-pills" aria-label="active rules">
+      <span class="pill">R1</span><span class="pill">R3</span><span class="pill">R5</span><span class="pill">R6</span><span class="pill">R7</span><span class="pill">R8</span>
+    </span>
+    <span class="topbar-note">read-only · zero packets to the target</span>
+  </div>
+</header>
+
+<main>
+
+  <!-- ── target input ─────────────────────────────────────────────── -->
+  <section class="panel scanbar" aria-labelledby="scan-heading">
+    <h2 id="scan-heading" class="sr-only">Scan a target</h2>
+    <form id="scan-form" autocomplete="off">
+      <div class="input-wrap">
+        <label class="sr-only" for="target">Repository or organisation</label>
+        <input
+          id="target"
+          name="target"
+          type="text"
+          spellcheck="false"
+          placeholder="https://github.com/acme  ·  acme/starter-app  ·  fixtures/ground-truth">
+        <span id="target-hint" class="target-hint">a repository, an organisation, or several of either</span>
+      </div>
+      <button id="scan-btn" type="submit" class="btn btn-primary">Scan</button>
+    </form>
+
+    <div class="quick-row">
+      <span class="quick-label">Load</span>
+      <button type="button" class="chip chip-action" data-fixture>Frozen fixture</button>
+      <span class="quick-sep" aria-hidden="true"></span>
+      <span class="quick-label">Saved reports</span>
+      <span id="report-chips" class="chip-list"></span>
+    </div>
+
+    <div class="scan-options">
+      <label class="opt"><input type="checkbox" id="opt-only-live"> only still-present</label>
+      <label class="opt"><input type="checkbox" id="opt-forks"> include forks</label>
+      <label class="opt"><input type="checkbox" id="opt-archived"> include archived</label>
+      <label class="opt opt-num">max commits/repo
+        <input type="number" id="opt-max-commits" min="0" step="100" value="1500">
+      </label>
+    </div>
+  </section>
+
+  <!-- ── progress ─────────────────────────────────────────────────── -->
+  <section class="panel progress-panel" id="progress-panel" hidden aria-live="polite">
+    <div class="progress-head">
+      <span class="spinner" id="progress-spinner" aria-hidden="true"></span>
+      <h2 id="progress-title">Scanning</h2>
+      <span class="progress-elapsed" id="progress-elapsed">0.0s</span>
+    </div>
+    <pre class="progress-log" id="progress-log" tabindex="0"></pre>
+  </section>
+
+  <!-- ── error ────────────────────────────────────────────────────── -->
+  <section class="panel error-panel" id="error-panel" hidden>
+    <h2>Scan failed</h2>
+    <pre id="error-text"></pre>
+  </section>
+
+  <!-- ── empty state ──────────────────────────────────────────────── -->
+  <section class="panel empty-state" id="empty-state">
+    <p class="empty-lead">Paste a public GitHub repository or organisation above.</p>
+    <p>Ratchet walks the commit history looking for moments where a security control that
+      <em>existed</em> was weakened or removed &mdash; and links each one to the error the
+      author was trying to silence.</p>
+    <ul class="empty-rules">
+      <li><b>R1</b> database policy weakened</li>
+      <li><b>R3</b> auth guard stripped</li>
+      <li><b>R5</b> trust boundary widened</li>
+      <li><b>R6</b> secret crossed to the client</li>
+      <li><b>R7</b> rate limit / abuse check removed</li>
+      <li><b>R8</b> input validation weakened</li>
+    </ul>
+  </section>
+
+  <!-- ── results ──────────────────────────────────────────────────── -->
+  <div id="results" hidden>
+
+    <section class="panel summary" aria-label="scan summary">
+      <div class="summary-head">
+        <div>
+          <h2 id="summary-target">—</h2>
+          <p id="summary-sub" class="summary-sub">—</p>
+        </div>
+        <div class="summary-actions">
+          <span id="summary-source" class="source-tag"></span>
+          <button
+            id="datahub-btn"
+            type="button"
+            class="btn btn-secondary"
+            title="Emit this scan's findings to a local DataHub instance"
+            disabled>Push to DataHub</button>
+        </div>
+      </div>
+      <div class="hero" id="hero"></div>
+      <div class="stat-row" id="stat-row"></div>
+      <div id="datahub-result" class="datahub-result" hidden aria-live="polite"></div>
+    </section>
+
+    <section class="panel chart-panel" aria-labelledby="chart-heading">
+      <div class="panel-head">
+        <div>
+          <h2 id="chart-heading">Security decay curve</h2>
+          <p class="panel-sub" id="chart-sub">security score per commit, oldest to newest</p>
+        </div>
+        <div class="chart-legend" id="chart-legend"></div>
+      </div>
+      <div class="chart-host" id="chart-host"></div>
+      <p class="chart-note" id="chart-note"></p>
+    </section>
+
+    <div class="split">
+      <section class="panel timeline-panel" aria-labelledby="timeline-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="timeline-heading">Findings timeline</h2>
+            <p class="panel-sub" id="timeline-sub">—</p>
+          </div>
+          <div class="sort-toggle" role="group" aria-label="sort findings">
+            <button type="button" class="seg is-active" data-sort="time">by time</button>
+            <button type="button" class="seg" data-sort="rank">by rank</button>
+          </div>
+        </div>
+        <ol class="timeline" id="timeline"></ol>
+      </section>
+
+      <section class="panel detail-panel" id="detail-panel" aria-labelledby="detail-heading">
+        <h2 id="detail-heading" class="sr-only">Finding detail</h2>
+        <div id="detail"></div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<!-- app.js not loaded in the standalone before-preview: it would hit /api endpoints that don't exist at file://. -->
+</body>
+</html>

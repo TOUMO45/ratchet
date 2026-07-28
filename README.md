@@ -16,6 +16,8 @@ repository the organisation owns.
 > dashboard"*. State-based scanners see only the final `USING (true)`. Ratchet
 > sees the retreat.
 
+**License:** Apache-2.0 (see [`LICENSE`](LICENSE)).
+
 ---
 
 ## Why this exists
@@ -69,6 +71,12 @@ source .venv/bin/activate           # or .venv\Scripts\activate on Windows
 pip install -e .
 ```
 
+Optional extras:
+
+```bash
+pip install -e ".[mcp]"             # adds the read-only MCP Server (see below)
+```
+
 Verify the install by running the eval harness against the frozen fixture — this
 also confirms that the six deterministic detectors are wired up correctly:
 
@@ -98,7 +106,7 @@ ratchet scan-org https://github.com/<org>
 Common flags: `--only-live` (drop leads whose weakening was already restored),
 `--include-forks`, `--max-repos N`, `--max-commits N`. See `ratchet scan-org --help`.
 
-### Web UI (recommended for the demo)
+### Web UI
 
 ```bash
 python -m ratchet serve --port 8000
@@ -110,32 +118,44 @@ fixture** to run the built-in test fixture. Results render as:
 - a **security decay curve** over commits,
 - a **findings timeline** with severity, cause, and still-present-in-HEAD flag,
 - a per-finding **detail view** with the before/after diff and the linked
-  cause commit.
+  cause commit,
+- a **Push to DataHub** button on the results screen once the scan finishes
+  (see *DataHub integration* below).
 
 ---
 
 ## How to test it (quick end-to-end)
 
-1. Install as above.
-2. Run `python -m ratchet.eval` — must report `recall = 6/6, false positives = 0`
-   on the frozen fixture.
-3. Run `python -m pytest -q` — expect the full test suite to pass.
-4. Run `python -m ratchet serve` and open `http://127.0.0.1:8000`.
-5. Click **Frozen fixture**. Wait for the scan to finish (single-digit seconds).
-6. Confirm the timeline shows **four findings**: one each for R1, R3, R5, R6.
-   (The fixture also plants R2/R4 positives — Ratchet does not ship detectors
-   for those; see *Known Limitations* below.)
-7. Optional: click **Push to DataHub** to emit the scan into a local DataHub
-   instance (see *DataHub integration* below).
+The whole pipeline can be exercised in under five minutes.
+
+1. **Install** as above (`pip install -e .` and, if you plan to test the MCP
+   Server too, `pip install -e ".[mcp]"`).
+2. **Eval harness:** run `python -m ratchet.eval`. Must report
+   `recall = 6/6, false positives = 0` on the frozen fixture.
+3. **Unit tests:** run `python -m pytest -q`. Full suite must pass.
+4. **CLI smoke:** run `ratchet scan-org https://github.com/demeesterroel`
+   (or any other public GitHub user/org you are authorised to test). Look
+   at the JSON summary written under `./out/`.
+5. **Web UI:** run `python -m ratchet serve` and open
+   `http://127.0.0.1:8000`. Click **Frozen fixture**. Wait a few seconds.
+   Confirm the timeline shows the fixture's four detected findings
+   (one each for R1, R3, R5, R6). The fixture also plants R2/R4 positives —
+   Ratchet ships no detectors for those (see *Known Limitations*).
+6. **DataHub push:** with a local DataHub instance running (see the section
+   below), click **Push to DataHub** on the results screen. The UI links
+   straight to the pushed dataset when the emit succeeds.
+7. **MCP Server:** launch `python -m ratchet.mcp_server` and connect an
+   MCP-capable agent (Claude Desktop, Claude Code, etc.). See the
+   [MCP Server](#mcp-server) section for the exact client-side config.
 
 Restrictions to be aware of while testing:
 
 - **Do not edit anything under `fixtures/`.** The fixture is the ground truth
-  the eval harness scores against; a pre-commit guard rejects any staged change
-  in that tree, and editing it would silently invalidate every recall number in
-  this README.
-- **Repository targets must be public and in-scope.** Ratchet's design keeps it
-  legal against public GitHub content, but only *you* know whether a given
+  the eval harness scores against; a pre-commit guard rejects any staged
+  change in that tree, and editing it would silently invalidate every recall
+  number in this README.
+- **Repository targets must be public and in-scope.** Ratchet's design keeps
+  it legal against public GitHub content, but only *you* know whether a given
   bug-bounty program accepts findings sourced this way — check the program
   policy first.
 - **Do not run against private targets you have not been authorised to test.**
@@ -158,32 +178,130 @@ The **cause → weakening** edge that is the whole point of Ratchet is emitted a
 graph shows *why* the control was removed as first-class metadata rather than a
 comment on a finding.
 
-Two ways to use it:
+### Connecting to DataHub — end to end
 
-- **From the web UI:** the results page has a **Push to DataHub** button.
-  Clicking it POSTs to `/api/scan/{job_id}/push-datahub`, which reconstructs
-  `Finding` objects from the report, groups by repo, and calls
-  `DatahubSink.emit_scan(repo, findings, commit_meta)`. On success the UI shows
-  a link straight to the pushed dataset in the DataHub UI.
-- **From code:** instantiate `DatahubSink(gms_server=...)` once and call
-  `emit_scan(repo, findings)` per scan. Dedup state lives on the instance, so
-  running many scans against the same GMS produces a coherent lineage graph
-  rather than duplicate nodes.
+1. **Start DataHub locally** (any recent DataHub Quickstart works):
 
-Configure via environment variables (all optional, defaults target
+   ```bash
+   pip install acryl-datahub
+   datahub docker quickstart
+   ```
+
+   Wait for it to report the GMS (`http://localhost:8080`) and the React UI
+   (`http://localhost:9002`) as healthy.
+
+2. **(Optional) point Ratchet at a non-default GMS.** Skip this if you kept
+   Quickstart's defaults.
+
+   ```bash
+   # Any Unix shell
+   export RATCHET_DATAHUB_GMS=http://localhost:8080
+   export RATCHET_DATAHUB_UI=http://localhost:9002
+   export RATCHET_DATAHUB_TOKEN=<personal-access-token>   # only if GMS requires one
+   ```
+
+   PowerShell equivalent: `$env:RATCHET_DATAHUB_GMS = "http://localhost:8080"`.
+
+3. **Start Ratchet and run a scan.** Either paste a GitHub URL in the web UI
+   (`python -m ratchet serve`) or run `ratchet scan-org …` from the CLI.
+
+4. **Push:**
+   - **From the web UI:** the results page shows a **Push to DataHub** button
+     once the scan finishes. Clicking it POSTs to
+     `/api/scan/{job_id}/push-datahub`, which reconstructs `Finding` objects
+     from the report, groups them by repo, and calls
+     `DatahubSink.emit_scan(repo, findings, commit_meta)`. On success the UI
+     shows a link straight to the pushed dataset in the DataHub UI.
+   - **From code:** instantiate `DatahubSink(gms_server=…)` once and call
+     `emit_scan(repo, findings)` per scan. Dedup state lives on the instance,
+     so running many scans against the same GMS produces a coherent lineage
+     graph rather than duplicate nodes.
+
+5. **Inspect the result** in the DataHub UI: the scanned repo appears as a
+   Dataset; each rule shows up as an Assertion with a run history; each
+   weakening / cause commit is a DataJob, with the cause→weakening edge on the
+   lineage tab.
+
+**Environment variables** (all optional, defaults target
 `datahub docker quickstart`):
 
-- `RATCHET_DATAHUB_GMS` — DataHub GMS URL (default `http://localhost:8080`).
-- `RATCHET_DATAHUB_UI` — DataHub React UI URL (default `http://localhost:9002`).
-- `RATCHET_DATAHUB_TOKEN` — access token, if your GMS requires one.
+| Variable                | Purpose                       | Default                 |
+|-------------------------|-------------------------------|-------------------------|
+| `RATCHET_DATAHUB_GMS`   | DataHub GMS URL               | `http://localhost:8080` |
+| `RATCHET_DATAHUB_UI`    | DataHub React UI URL          | `http://localhost:9002` |
+| `RATCHET_DATAHUB_TOKEN` | GMS access token if required  | *(unset)*               |
 
 ---
 
-## Live demo
+## MCP Server
 
-<!-- Live demo URL for judges: -->
-Live demo URL: *(to be filled in — link to the deployed UI or a recorded
-walkthrough will be added here before submission).*
+Ratchet ships a read-only **MCP Server** (`ratchet/mcp_server.py`) that lets any
+MCP-capable agent — Claude Desktop, Claude Code, Cursor, etc. — browse Ratchet's
+findings without touching the scan pipeline. This is an *additional* interface;
+the DataHub sink and the web UI are unchanged.
+
+### Install and run
+
+```bash
+pip install -e ".[mcp]"              # optional extra; installs the mcp SDK
+python -m ratchet.mcp_server         # stdio transport, default
+```
+
+By default the server reads saved reports from `./examples/*.json`. Point it
+elsewhere with `--examples DIR` or `RATCHET_EXAMPLES_DIR=/path`.
+
+### Tools exposed
+
+| Tool                                     | Purpose                                                        |
+|------------------------------------------|----------------------------------------------------------------|
+| `list_recent_weakenings(repo?, limit?)`  | Findings across all saved reports, newest first; optional repo substring filter. |
+| `get_finding(repo, commit, rule)`        | Full detail for one finding: before/after, cause, impact, `still_present`. |
+| `explain_cause(repo, commit)`            | Human-readable cause sentence (self-confessed or cross-commit). |
+
+All three are read-only. They never start a scan, never write to disk, never
+talk to GitHub.
+
+### Wiring into Claude Desktop
+
+Add to `claude_desktop_config.json`
+(`%APPDATA%\Claude\claude_desktop_config.json` on Windows,
+`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS):
+
+```json
+{
+  "mcpServers": {
+    "ratchet": {
+      "command": "python",
+      "args": ["-m", "ratchet.mcp_server"],
+      "cwd": "/absolute/path/to/ratchet"
+    }
+  }
+}
+```
+
+Restart Claude Desktop; the three tools appear under the 🔨 menu. Ask
+*"list recent weakenings on sacred-fire-songs"* to smoke-test end to end.
+
+### Test the MCP Server without a chat client
+
+If you just want to prove the server works, drive it as a stdio MCP client
+from Python:
+
+```python
+import asyncio, json, sys
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+params = StdioServerParameters(command=sys.executable, args=["-m", "ratchet.mcp_server"])
+
+async def main():
+    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+        await s.initialize()
+        res = await s.call_tool("list_recent_weakenings", {"repo": "sacred-fire-songs", "limit": 3})
+        print(json.loads(res.content[0].text))
+
+asyncio.run(main())
+```
 
 ---
 
@@ -204,11 +322,12 @@ to judges during the live demo rather than published here.
 Python 3.11 · `GitPython` (history walker) · `tree-sitter` (AST for py/js/ts/sql)
 · `typer`/`argparse` CLI · `fastapi` local API · a plain-JS single-page UI (no
 build step, no framework, no CDN) · one LLM provider called only from the
-prosecutor, if ever. Deterministic detectors run first; correlation links each
-weakening to the closest matching error signal in the surrounding window; the
-still-present check re-runs each detector against `HEAD` so a weakening the
-target has already fixed is labelled *restored* rather than presented as a
-live lead.
+prosecutor, if ever · `acryl-datahub` for the DataHub sink · `mcp` (optional)
+for the read-only MCP Server. Deterministic detectors run first; correlation
+links each weakening to the closest matching error signal in the surrounding
+window; the still-present check re-runs each detector against `HEAD` so a
+weakening the target has already fixed is labelled *restored* rather than
+presented as a live lead.
 
 ---
 

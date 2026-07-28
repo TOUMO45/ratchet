@@ -3,62 +3,95 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ratchet — security control regressions over time</title>
-<!-- Inlined so the page never issues a /favicon.ico request; a 404 in the
-     console is still a console error. -->
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f14'/%3E%3Cpath d='M6 10h20M6 16h14M6 22h8' stroke='%23f6543e' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<meta name="theme-color" content="#07111f">
+<title>Ratchet — Trajectory monitor</title>
+<!-- Favicon inlined so the page never issues a /favicon.ico request. -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2307111f'/%3E%3Cpath d='M6 10h20M6 16h14M6 22h8' stroke='%23ff6b63' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
+<div class="ambient ambient-one"></div>
+<div class="ambient ambient-two"></div>
 
 <header class="topbar">
-  <div class="brand">
-    <span class="brand-mark" aria-hidden="true"></span>
-    <div class="brand-text">
-      <h1>Ratchet</h1>
-      <p>Every other tool reports the current state. Ratchet reports the <em>trajectory</em>.</p>
-    </div>
-  </div>
-  <div class="topbar-meta">
-    <span class="rule-pills" aria-label="active rules">
-      <span class="pill">R1</span><span class="pill">R3</span><span class="pill">R5</span><span class="pill">R6</span>
+  <a class="brand" href="#top" aria-label="Ratchet home">
+    <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span>
+      <strong>RATCHET</strong>
+      <small>Trajectory monitor</small>
     </span>
-    <span class="topbar-note">read-only · zero packets to the target</span>
+  </a>
+  <div class="topbar-meta">
+    <div class="live-state"><span class="live-dot"></span><span id="liveText">monitor online</span></div>
+    <span class="topbar-divider"></span>
+    <span class="mono muted">read-only</span>
+    <span class="topbar-divider"></span>
+    <span class="mono muted">zero packets to target</span>
   </div>
 </header>
 
-<main>
+<main id="top" class="page-shell">
+  <section class="intro-row">
+    <div>
+      <p class="eyebrow"><span class="eyebrow-dot"></span>REPOSITORY INTELLIGENCE</p>
+      <h1>See where the system<br /><em>is heading.</em></h1>
+      <p class="intro-copy">Ratchet follows the commit trail to surface the moments where a security control bends, disappears, or quietly changes direction &mdash; and links each one to the error the author was trying to silence.</p>
+    </div>
+    <div class="intro-aside">
+      <span class="orb orb-cyan"></span>
+      <span class="orb orb-pink"></span>
+      <span class="orb orb-yellow"></span>
+      <p><strong>6</strong> control lenses<br /><span>one trajectory at a time</span></p>
+    </div>
+  </section>
 
   <!-- ── target input ─────────────────────────────────────────────── -->
-  <section class="panel scanbar" aria-labelledby="scan-heading">
-    <h2 id="scan-heading" class="sr-only">Scan a target</h2>
-    <form id="scan-form" autocomplete="off">
-      <div class="input-wrap">
-        <label class="sr-only" for="target">Repository or organisation</label>
+  <section class="panel scan-panel" aria-labelledby="scan-title">
+    <div class="panel-heading">
+      <div>
+        <span class="section-kicker">01 / LOAD A TARGET</span>
+        <h2 id="scan-title">Start with a repository.</h2>
+      </div>
+      <span class="panel-index">RATCHET / INPUT</span>
+    </div>
+
+    <form id="scan-form" class="scan-form" autocomplete="off">
+      <label class="input-wrap" for="target">
+        <span class="input-prefix" aria-hidden="true">&#8627;</span>
         <input
           id="target"
           name="target"
           type="text"
           spellcheck="false"
-          placeholder="https://github.com/acme  ·  acme/starter-app  ·  fixtures/ground-truth">
-        <span id="target-hint" class="target-hint">a repository, an organisation, or several of either</span>
-      </div>
-      <button id="scan-btn" type="submit" class="btn btn-primary">Scan</button>
+          placeholder="github.com/org/repository &nbsp;&middot;&nbsp; fixtures/ground-truth">
+      </label>
+      <button id="scan-btn" type="submit" class="primary-button">
+        <span>Scan trajectory</span>
+        <span class="button-arrow" aria-hidden="true">&#8599;</span>
+      </button>
     </form>
+    <p id="target-hint" class="helper-text">a repository, an organisation, or several of either</p>
 
-    <div class="quick-row">
-      <span class="quick-label">Load</span>
-      <button type="button" class="chip chip-action" data-fixture>Frozen fixture</button>
-      <span class="quick-sep" aria-hidden="true"></span>
-      <span class="quick-label">Saved reports</span>
-      <span id="report-chips" class="chip-list"></span>
+    <div class="tab-row" role="tablist" aria-label="Target source">
+      <button class="tab-button is-active" type="button" role="tab" aria-selected="true" data-tab="fixtures">Load fixtures <span id="fixture-count">01</span></button>
+      <button class="tab-button" type="button" role="tab" aria-selected="false" data-tab="reports">Saved reports <span id="report-count">00</span></button>
+      <span class="tab-line"></span>
     </div>
 
-    <div class="scan-options">
-      <label class="opt"><input type="checkbox" id="opt-only-live"> only still-present</label>
-      <label class="opt"><input type="checkbox" id="opt-forks"> include forks</label>
-      <label class="opt"><input type="checkbox" id="opt-archived"> include archived</label>
-      <label class="opt opt-num">max commits/repo
+    <div id="fixture-panel" class="source-panel is-visible" role="tabpanel">
+      <div class="chip-grid" id="fixture-chips">
+        <button type="button" class="fixture-chip" data-target="fixtures/ground-truth">Frozen fixture<b>6/6 recall</b></button>
+      </div>
+    </div>
+    <div id="report-panel" class="source-panel" role="tabpanel" hidden>
+      <div class="chip-grid" id="report-chips"></div>
+    </div>
+
+    <div class="filters-row">
+      <label class="check-control"><input type="checkbox" id="opt-only-live"><span class="fake-check"></span>only still-present</label>
+      <label class="check-control"><input type="checkbox" id="opt-forks"><span class="fake-check"></span>include forks</label>
+      <label class="check-control"><input type="checkbox" id="opt-archived"><span class="fake-check"></span>include archived</label>
+      <label class="max-commits">max commits / repo
         <input type="number" id="opt-max-commits" min="0" step="100" value="1500">
       </label>
     </div>
@@ -80,70 +113,128 @@
     <pre id="error-text"></pre>
   </section>
 
-  <!-- ── empty state ──────────────────────────────────────────────── -->
-  <section class="panel empty-state" id="empty-state">
-    <p class="empty-lead">Paste a public GitHub repository or organisation above.</p>
-    <p>Ratchet walks the commit history looking for moments where a security control that
-      <em>existed</em> was weakened or removed &mdash; and links each one to the error the
-      author was trying to silence.</p>
-    <ul class="empty-rules">
-      <li><b>R1</b> database policy weakened</li>
-      <li><b>R3</b> auth guard stripped</li>
-      <li><b>R5</b> trust boundary widened</li>
-      <li><b>R6</b> secret crossed to the client</li>
-    </ul>
+  <!-- ── dashboard: signal map + signal queue ─────────────────────── -->
+  <section class="dashboard-grid" id="dashboard-grid" hidden>
+    <article class="panel trajectory-panel">
+      <div class="panel-heading compact-heading">
+        <div>
+          <span class="section-kicker">02 / TRAJECTORY</span>
+          <h2>Signal map</h2>
+        </div>
+        <div class="heading-status" id="mapStatusRow"><span class="status-pulse"></span><span id="mapStatus">waiting for scan</span></div>
+      </div>
+
+      <div class="map-summary">
+        <div><span class="summary-label">SECURITY SCORE</span><strong id="riskScore">&mdash;</strong></div>
+        <div><span class="summary-label">WEAKENINGS</span><strong id="driftCount">0 <small>events</small></strong></div>
+        <div><span class="summary-label">COMMITS WALKED</span><strong id="trailLength">&mdash;</strong></div>
+      </div>
+
+      <div class="trajectory-map" id="trajectory-map" aria-label="Signal map: weakening events across six control lenses">
+        <div class="map-axis axis-top"><span>older commits</span><span>latest</span></div>
+        <div class="lane lane-coral"  data-rule="R1"><span class="lane-label">R1 <b>policy</b></span><span class="lane-line"></span></div>
+        <div class="lane lane-violet" data-rule="R3"><span class="lane-label">R3 <b>auth</b></span><span class="lane-line"></span></div>
+        <div class="lane lane-cyan"   data-rule="R5"><span class="lane-label">R5 <b>trust</b></span><span class="lane-line"></span></div>
+        <div class="lane lane-yellow" data-rule="R6"><span class="lane-label">R6 <b>secrets</b></span><span class="lane-line"></span></div>
+        <div class="lane lane-pink"   data-rule="R7"><span class="lane-label">R7 <b>abuse</b></span><span class="lane-line"></span></div>
+        <div class="lane lane-mint"   data-rule="R8"><span class="lane-label">R8 <b>inputs</b></span><span class="lane-line"></span></div>
+        <div class="map-axis axis-bottom"><span>older</span><span>latest</span></div>
+      </div>
+
+      <div class="legend-row">
+        <span><i class="legend-dot dot-coral"></i>R1 policy</span>
+        <span><i class="legend-dot dot-violet"></i>R3 auth</span>
+        <span><i class="legend-dot dot-cyan"></i>R5 trust</span>
+        <span><i class="legend-dot dot-yellow"></i>R6 secrets</span>
+        <span><i class="legend-dot dot-pink"></i>R7 abuse</span>
+        <span><i class="legend-dot dot-mint"></i>R8 inputs</span>
+      </div>
+    </article>
+
+    <aside class="panel activity-panel">
+      <div class="panel-heading compact-heading">
+        <div>
+          <span class="section-kicker">03 / LIVE FEED</span>
+          <h2>Signal queue</h2>
+        </div>
+        <span class="queue-count" id="queueCount">00</span>
+      </div>
+
+      <div class="activity-list" id="activityList">
+        <div class="saved-report-empty"><span class="empty-icon">&#10022;</span><span>Findings will appear here after a scan.</span></div>
+      </div>
+
+      <div class="activity-footer">
+        <span class="tiny-live-dot"></span>
+        <span id="footer-text">Listening for trajectory shifts</span>
+        <button id="datahub-btn" type="button" class="datahub-inline-btn" title="Push this scan's findings to DataHub" disabled>Push to DataHub</button>
+      </div>
+    </aside>
   </section>
 
-  <!-- ── results ──────────────────────────────────────────────────── -->
-  <div id="results" hidden>
-
-    <section class="panel summary" aria-label="scan summary">
-      <div class="summary-head">
-        <div>
-          <h2 id="summary-target">—</h2>
-          <p id="summary-sub" class="summary-sub">—</p>
-        </div>
-        <span id="summary-source" class="source-tag"></span>
+  <!-- ── decay curve ──────────────────────────────────────────────── -->
+  <section class="panel chart-panel" id="chart-panel" hidden aria-labelledby="chart-heading">
+    <div class="panel-heading compact-heading">
+      <div>
+        <span class="section-kicker">04 / DECAY CURVE</span>
+        <h2 id="chart-heading">Security decay curve</h2>
+        <p class="helper-text" id="chart-sub">security score per commit, oldest to newest</p>
       </div>
-      <div class="hero" id="hero"></div>
-      <div class="stat-row" id="stat-row"></div>
-    </section>
-
-    <section class="panel chart-panel" aria-labelledby="chart-heading">
-      <div class="panel-head">
-        <div>
-          <h2 id="chart-heading">Security decay curve</h2>
-          <p class="panel-sub" id="chart-sub">security score per commit, oldest to newest</p>
-        </div>
-        <div class="chart-legend" id="chart-legend"></div>
-      </div>
-      <div class="chart-host" id="chart-host"></div>
-      <p class="chart-note" id="chart-note"></p>
-    </section>
-
-    <div class="split">
-      <section class="panel timeline-panel" aria-labelledby="timeline-heading">
-        <div class="panel-head">
-          <div>
-            <h2 id="timeline-heading">Findings timeline</h2>
-            <p class="panel-sub" id="timeline-sub">—</p>
-          </div>
-          <div class="sort-toggle" role="group" aria-label="sort findings">
-            <button type="button" class="seg is-active" data-sort="time">by time</button>
-            <button type="button" class="seg" data-sort="rank">by rank</button>
-          </div>
-        </div>
-        <ol class="timeline" id="timeline"></ol>
-      </section>
-
-      <section class="panel detail-panel" id="detail-panel" aria-labelledby="detail-heading">
-        <h2 id="detail-heading" class="sr-only">Finding detail</h2>
-        <div id="detail"></div>
-      </section>
+      <div class="chart-legend" id="chart-legend"></div>
     </div>
+    <div class="chart-host" id="chart-host"></div>
+    <p class="chart-note" id="chart-note"></p>
+  </section>
+
+  <!-- ── timeline + detail split ──────────────────────────────────── -->
+  <div class="split" id="split-panel" hidden>
+    <section class="panel timeline-panel" aria-labelledby="timeline-heading">
+      <div class="panel-heading compact-heading">
+        <div>
+          <span class="section-kicker">05 / FINDINGS</span>
+          <h2 id="timeline-heading">Findings timeline</h2>
+          <p class="helper-text" id="timeline-sub">&mdash;</p>
+        </div>
+        <div class="sort-toggle" role="group" aria-label="sort findings">
+          <button type="button" class="seg is-active" data-sort="time">by time</button>
+          <button type="button" class="seg" data-sort="rank">by rank</button>
+        </div>
+      </div>
+      <ol class="timeline" id="timeline"></ol>
+    </section>
+
+    <section class="panel detail-panel" aria-labelledby="detail-heading">
+      <div class="panel-heading compact-heading">
+        <div>
+          <span class="section-kicker">06 / DETAIL</span>
+          <h2 id="detail-heading">Finding detail</h2>
+        </div>
+      </div>
+      <div id="detail"></div>
+    </section>
   </div>
+
+  <!-- ── datahub result box ───────────────────────────────────────── -->
+  <div id="datahub-result" hidden aria-live="polite"></div>
+
+  <!-- ── control strip ────────────────────────────────────────────── -->
+  <section class="control-strip panel">
+    <div class="strip-copy">
+      <span class="section-kicker">CONTROL LENSES</span>
+      <p>Every signal has a story behind it. Follow the color to the commit that changed the shape of the system.</p>
+    </div>
+    <div class="lens-list">
+      <span class="lens lens-coral"><b>R1</b> database policy weakened</span>
+      <span class="lens lens-violet"><b>R3</b> auth guard stripped</span>
+      <span class="lens lens-cyan"><b>R5</b> trust boundary widened</span>
+      <span class="lens lens-yellow"><b>R6</b> secret crossed to client</span>
+      <span class="lens lens-pink"><b>R7</b> abuse check removed</span>
+      <span class="lens lens-mint"><b>R8</b> input validation weakened</span>
+    </div>
+  </section>
 </main>
 
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>
