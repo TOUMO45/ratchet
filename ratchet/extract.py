@@ -273,16 +273,104 @@ def clone_read_only(url: str, work_dir: Path | None = None, timeout: float | Non
         "GIT_ASKPASS": "",
         "GCM_INTERACTIVE": "never",
     }
-    proc = subprocess.run(
-        ["git", "clone", "--quiet", "--", url, str(target)],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
+
+    # `git clone` spawns grandchildren (git-remote-https, git-index-pack).
+    # subprocess.run's built-in timeout only kills the direct child, and
+    # Popen.communicate then blocks on grandchildren that still hold the
+    # pipe FDs — the exact deadlock BPO-31447 describes. So we manage the
+    # timeout ourselves and kill the whole process tree on overrun.
+    popen_kwargs: dict[str, Any] = dict(
+        args=["git", "clone", "--quiet", "--", url, str(target)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         env=env,
     )
+    if sys.platform == "win32":
+        # New process group so Ctrl-Break / taskkill /T can reach the tree.
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(**popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc.pid)
+        # Drain in the background so we never block on grandchildren that
+        # still hold the pipe FDs.
+        def _drain() -> None:
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+        threading.Thread(target=_drain, daemon=True).start()
+        raise subprocess.TimeoutExpired(
+            cmd=popen_kwargs["args"], timeout=timeout
+        )
+    stderr_text = (stderr or b"").decode("utf-8", errors="replace")
     if proc.returncode != 0:
-        raise RuntimeError(f"git clone failed ({proc.returncode}): {proc.stderr.strip()[:400]}")
+        raise RuntimeError(
+            f"git clone failed ({proc.returncode}): {stderr_text.strip()[:400]}"
+        )
     return target
+
+
+def _kill_tree(pid: int) -> None:
+    """Kill a subprocess and every one of its descendants.
+
+    Windows: `taskkill /F /T` walks the process tree; SIGTERM/os.kill only
+    hits the direct child, leaving git-remote-https / git-index-pack alive.
+    Unix: `os.killpg` on the group we opened with start_new_session=True.
+    Best-effort: a failure here must not mask the timeout it accompanies.
+    """
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=10,
+            )
+        else:
+            import signal
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def cleanup_work_dir(work_dir: Path | None = None, max_age_seconds: float = 2 * 3600) -> int:
+    """Delete stale scratch clones from the work directory.
+
+    Called at server startup so previous crashes don't snowball into slow,
+    disk-thrashing scans. `max_age_seconds` defaults to 2h — long enough
+    for a legitimately slow scan to finish, short enough that no partial
+    clone hangs around into the next demo session.
+
+    Returns the number of directories deleted. Never raises: a permission
+    error on one clone must not prevent removing the rest.
+    """
+    import time as _time
+
+    root = work_dir or Path(tempfile.gettempdir()) / "ratchet-work"
+    if not root.is_dir():
+        return 0
+
+    removed = 0
+    cutoff = _time.time() - max_age_seconds
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        try:
+            if child.stat().st_mtime > cutoff:
+                continue
+        except OSError:
+            continue
+        try:
+            cleanup(child)
+            if not child.exists():
+                removed += 1
+        except Exception:
+            continue
+    return removed
 
 
 def _force_writable(func: Any, target: Any, _exc: Any) -> None:

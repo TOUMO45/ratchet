@@ -113,6 +113,13 @@
     <pre id="error-text"></pre>
   </section>
 
+  <!-- ── per-repo failures (scan itself succeeded but some clones failed) -->
+  <section class="panel error-panel" id="failed-panel" hidden aria-live="polite">
+    <h2 id="failed-title">Some repositories could not be scanned</h2>
+    <p class="helper-text" id="failed-sub">The scan completed, but the repositories below did not produce a trajectory. Retry after a network hiccup, or set <code>GITHUB_TOKEN</code> if you are being rate-limited.</p>
+    <ul class="failed-list" id="failed-list"></ul>
+  </section>
+
   <!-- ── dashboard: signal map + signal queue ─────────────────────── -->
   <section class="dashboard-grid" id="dashboard-grid" hidden>
     <article class="panel trajectory-panel">

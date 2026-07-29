@@ -736,18 +736,28 @@
     driftEl.appendChild(driftSub);
 
     var commits = (state.report && state.report.commits_scanned) || 0;
-    trailEl.textContent = commits ? commits.toLocaleString() + " commits" : "—";
+    var failedCount = ((state.report && state.report.repos_failed) || []).length;
+    if (commits) {
+      trailEl.textContent = commits.toLocaleString() + " commits";
+    } else if (failedCount) {
+      trailEl.textContent = "clone failed";
+    } else {
+      trailEl.textContent = "—";
+    }
 
-    // Status pill on the signal map heading
+    // Status pill on the signal map heading — "trajectory clean" only when
+    // the scan really produced 0 findings from actually-scanned repos, not
+    // when every clone failed and the report is empty by accident.
     var statusRow = $("mapStatusRow");
     var statusText = $("mapStatus");
-    if (weakenings === 0) {
-      statusText.textContent = "trajectory clean";
-      statusRow.classList.add("is-live");
-    } else {
+    if (weakenings > 0) {
       statusText.textContent = weakenings + " signal(s) mapped";
-      statusRow.classList.add("is-live");
+    } else if (failedCount) {
+      statusText.textContent = failedCount + " repo(s) failed to clone";
+    } else {
+      statusText.textContent = "trajectory clean";
     }
+    statusRow.classList.add("is-live");
   }
 
   // ── signal queue (real recent findings) ────────────────────────────
@@ -761,7 +771,11 @@
     if (!state.leads.length) {
       var empty = el("div", "saved-report-empty");
       empty.appendChild(el("span", "empty-icon", "✦"));
-      empty.appendChild(el("span", null, "No trajectory shifts detected in this scan."));
+      var failedCount = ((state.report && state.report.repos_failed) || []).length;
+      var msg = failedCount
+        ? "No findings — all " + failedCount + " target repositor" + (failedCount === 1 ? "y" : "ies") + " failed to clone. See the panel above."
+        : "No trajectory shifts detected in this scan.";
+      empty.appendChild(el("span", null, msg));
       host.appendChild(empty);
       return;
     }
@@ -1156,6 +1170,7 @@
     show($("chart-panel"), true);
     show($("split-panel"), true);
 
+    renderFailures();
     renderHero();
     renderSignalMap();
     renderQueue();
@@ -1163,6 +1178,40 @@
     renderTimeline();
     renderDetail();
     resetDatahubButton();
+  }
+
+  // ── per-repo clone/scan failures ───────────────────────────────────
+  // A completed scan whose report carries repos_failed[] used to look
+  // identical to a genuinely empty scan: "0 findings, trajectory clean".
+  // Surface the failures explicitly so the operator can tell the difference.
+  function renderFailures() {
+    var panel = $("failed-panel");
+    var list = $("failed-list");
+    var title = $("failed-title");
+    if (!panel || !list) return;
+
+    var failed = (state.report && state.report.repos_failed) || [];
+    if (!failed.length) {
+      panel.hidden = true;
+      clear(list);
+      return;
+    }
+
+    var totalRepos = (state.report.repos_scanned || 0) + failed.length;
+    title.textContent = failed.length + " of " + totalRepos +
+      " repositor" + (totalRepos === 1 ? "y" : "ies") + " could not be scanned";
+
+    clear(list);
+    failed.forEach(function (f) {
+      var li = el("li", null);
+      var name = el("span", "repo-name", String(f.repo || "(unknown repo)"));
+      var errText = String(f.error || "no error text — check the scan log");
+      var err = el("span", "repo-error", errText);
+      li.appendChild(name);
+      li.appendChild(err);
+      list.appendChild(li);
+    });
+    panel.hidden = false;
   }
 
   // ── deep links ─────────────────────────────────────────────────────

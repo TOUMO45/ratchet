@@ -39,6 +39,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ratchet.extract import cleanup_work_dir
 from ratchet.findings import Cause, Finding
 from ratchet.orgscan import (
     DEFAULT_CLONE_TIMEOUT_SECONDS,
@@ -271,6 +272,16 @@ def _datahub_dataset_url(repo: str) -> str:
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Ratchet", docs_url=None, redoc_url=None)
+
+    # Purge any partial scratch clones left over from previous crashes or
+    # aborted scans. Without this, repeated timeouts snowball: each new
+    # scan competes for disk with dozens of half-finished clones.
+    try:
+        removed = cleanup_work_dir()
+        if removed:
+            print(f"Ratchet: cleaned {removed} stale scratch clone(s) from ratchet-work/")
+    except Exception as exc:  # noqa: BLE001 - startup cleanup must not block boot
+        print(f"Ratchet: startup cleanup skipped ({type(exc).__name__}: {exc})")
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
