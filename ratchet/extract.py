@@ -239,7 +239,51 @@ def verify_parent_chain(deltas: list[CommitDelta]) -> bool:
 
 # --- read-only cloning of real target repos -----------------------------
 
-def clone_read_only(url: str, work_dir: Path | None = None, timeout: float | None = None) -> Path:
+def _authed_url(url: str, token: str | None) -> str:
+    """Return `url` with an x-access-token credential injected for github.com.
+
+    Only rewrites `https://github.com/...`. Non-GitHub hosts, ssh URLs and
+    already-credentialed URLs are returned unchanged so a token pulled from
+    the environment can't accidentally travel to the wrong host.
+    """
+    if not token:
+        return url
+    prefix = "https://github.com/"
+    if url.startswith(prefix) and "@" not in url[len("https://"):].split("/", 1)[0]:
+        return f"https://x-access-token:{token}@github.com/{url[len(prefix):]}"
+    return url
+
+
+def _scrub(text: str, token: str | None) -> str:
+    """Remove a token from a text blob before it enters a report / UI / DataHub.
+
+    Called on every error path in `clone_read_only`: `TimeoutExpired.cmd`,
+    stderr from a failed clone, RuntimeError messages — all include the URL
+    we passed to `git clone`, which carries the token. Missing this scrub
+    would leak the token into `repos_failed[].error`, which the UI renders
+    verbatim and the DataHub sink emits as an assertion property.
+    """
+    if not token or not text:
+        return text
+    replaced = text.replace(token, "***REDACTED***")
+    # Also scrub the whole `x-access-token:TOKEN@` credential prefix in case
+    # some other place echoes the URL with a slightly-mangled token form.
+    return replaced.replace(f"x-access-token:{token}", "x-access-token:***REDACTED***")
+
+
+def _scrubbed_args(args: list[str], token: str | None) -> list[str]:
+    """Argv for the git command with the token redacted, safe to include in
+    exceptions/logs. Used to build `TimeoutExpired.cmd` so pyexc formatting
+    of that field never surfaces the credential."""
+    return [_scrub(str(a), token) for a in args]
+
+
+def clone_read_only(
+    url: str,
+    work_dir: Path | None = None,
+    timeout: float | None = None,
+    token: str | None = None,
+) -> Path:
     """Clone `url` into a scratch directory for reading only. Never pushes,
     never writes back to the source. Caller owns cleanup of the returned
     path (see `cleanup`).
@@ -250,6 +294,14 @@ def clone_read_only(url: str, work_dir: Path | None = None, timeout: float | Non
     (which `Repo.clone_from` uses internally) and on Windows, so it cannot
     bound an org scan. Both paths run the same read-only `git clone` and
     return the same layout; only the timeout capability differs.
+
+    `token` (optional) is a GitHub PAT; when set, `https://github.com/...`
+    clone URLs are rewritten to `https://x-access-token:{token}@github.com/...`
+    so the clone is authenticated (5000 req/hr instead of ~60). The token is
+    scrubbed from every error message before propagation — `TimeoutExpired`,
+    `RuntimeError`, and stderr all pass through `_scrub` so the credential
+    never enters `repos_failed[].error`, the web UI, or DataHub.
+
     Raises `subprocess.TimeoutExpired` on overrun and `RuntimeError` on a
     clone failure.
     """
@@ -260,8 +312,10 @@ def clone_read_only(url: str, work_dir: Path | None = None, timeout: float | Non
         name = name[:-4]
     target = base / f"{name}-{uuid.uuid4().hex[:8]}"
 
+    effective_url = _authed_url(url, token)
+
     if timeout is None:
-        git.Repo.clone_from(url, target)
+        git.Repo.clone_from(effective_url, target)
         return target
 
     # Public read only: prompting is disabled outright so a repository that
@@ -279,8 +333,9 @@ def clone_read_only(url: str, work_dir: Path | None = None, timeout: float | Non
     # Popen.communicate then blocks on grandchildren that still hold the
     # pipe FDs — the exact deadlock BPO-31447 describes. So we manage the
     # timeout ourselves and kill the whole process tree on overrun.
+    popen_args = ["git", "clone", "--quiet", "--", effective_url, str(target)]
     popen_kwargs: dict[str, Any] = dict(
-        args=["git", "clone", "--quiet", "--", url, str(target)],
+        args=popen_args,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -304,13 +359,16 @@ def clone_read_only(url: str, work_dir: Path | None = None, timeout: float | Non
             except Exception:
                 pass
         threading.Thread(target=_drain, daemon=True).start()
+        # Re-raise with a token-scrubbed cmd so `str(exc)` (which the report
+        # displays verbatim) never shows the credential.
         raise subprocess.TimeoutExpired(
-            cmd=popen_kwargs["args"], timeout=timeout
+            cmd=_scrubbed_args(popen_args, token), timeout=timeout
         )
     stderr_text = (stderr or b"").decode("utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(
-            f"git clone failed ({proc.returncode}): {stderr_text.strip()[:400]}"
+            f"git clone failed ({proc.returncode}): "
+            f"{_scrub(stderr_text.strip(), token)[:400]}"
         )
     return target
 

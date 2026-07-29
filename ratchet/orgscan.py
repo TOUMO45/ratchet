@@ -223,6 +223,7 @@ def scan_repository(
     work_dir: Path | None = None,
     now: dt.datetime | None = None,
     log: Callable[[str], None] | None = None,
+    token: str | None = None,
 ) -> RepoScan:
     """Run the full pipeline over one repository. Never raises: any failure
     is captured on the returned RepoScan so an org scan continues."""
@@ -232,7 +233,9 @@ def scan_repository(
     clone_path: Path | None = None
 
     try:
-        clone_path = clone_read_only(repo.clone_url, work_dir=work_dir, timeout=clone_timeout)
+        clone_path = clone_read_only(
+            repo.clone_url, work_dir=work_dir, timeout=clone_timeout, token=token,
+        )
         _analyse(scan, clone_path, max_commits, now)
     except Exception as exc:  # noqa: BLE001 - one repo must never abort the org scan
         scan.error = f"{type(exc).__name__}: {str(exc).strip()[:300]}"
@@ -588,6 +591,7 @@ def scan_org(
             work_dir=work_dir,
             now=now,
             log=log,
+            token=token,
         )
 
     if jobs > 1 and len(queue) > 1:
