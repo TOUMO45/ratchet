@@ -9,3 +9,9 @@ dist/
 .venv/
 .env
 out/
+
+# Saved scan reports are kept local: they contain real-target vulnerability
+# details (repo names, commit SHAs, before/after diffs, still_present flags)
+# that would be pre-disclosure exposure if published. Keep them out of git.
+examples/*.json
+examples/**/*.json

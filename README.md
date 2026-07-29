@@ -312,8 +312,10 @@ least one **verified critical finding on a real, active target**. The details
 (repository name, commit SHA, and the specific weakening) are **kept private
 until responsibly disclosed** so this README is safe to share publicly.
 
-The report is on file locally under `examples/` and will be presented directly
-to judges during the live demo rather than published here.
+Saved scan reports live in `examples/` and are **gitignored** — see
+[`examples/README.md`](examples/README.md) for how to populate that directory
+locally. Findings are shown directly to judges during the demo rather than
+published here.
 
 ---
 
