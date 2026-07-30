@@ -9,6 +9,7 @@ dist/
 .venv/
 .env
 out/
+githubtoken.txt
 
 # Saved scan reports are kept local: they contain real-target vulnerability
 # details (repo names, commit SHAs, before/after diffs, still_present flags)
